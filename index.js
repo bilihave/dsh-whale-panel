@@ -393,6 +393,38 @@ async function getJson(url, cookies, timeoutMs = 15000) {
   try { return JSON.parse(text) } catch { throw new Error(`接口返回非 JSON（${res.status}）`) }
 }
 
+/**
+ * 给「内容↔评论」比对用的切词——**不能直接用上面的 tokenize**。
+ *
+ * tokenize 对中文的规则是「只收 2–6 字的整段，长的直接丢」，因为它是拿来学兴趣标签的
+ * （标签本来就是短词）。可字幕是整行连写的十几字，全部被丢掉 → 内容词画像几乎是空的 →
+ * 评论文本跟内容永远匹配不上、贴合度恒为 0（1.30.0 上线当天的真事故）。
+ *
+ * 这里改成：短段收整段，长段切成**二元组**（相邻两字），这样「游戏」「角色」「剪辑」
+ * 这类真正在说的词都能被命中；ASCII 词照旧收。
+ */
+const FUNC_BIGRAMS = new Set([
+  '我们', '你们', '他们', '这个', '那个', '就是', '可以', '什么', '没有', '一个', '自己',
+  '但是', '所以', '因为', '如果', '这样', '那样', '时候', '还是', '已经', '其实', '觉得',
+  '知道', '现在', '今天', '大家', '然后', '真的', '不是', '这些', '那些', '而且', '或者',
+  '的话', '一点', '一下', '这么', '那么', '起来', '出来', '过来', '下去', '上来',
+])
+
+function contentTerms(text) {
+  const clean = String(text || '').replace(/[^\u4e00-\u9fa5A-Za-z0-9+#.]+/g, ' ')
+  const out = []
+  const push = (w) => { if (w && !STOP.has(w) && !FUNC_BIGRAMS.has(w)) out.push(w) }
+  for (const part of clean.split(/\s+/)) {
+    if (!part) continue
+    if (/^[A-Za-z0-9+#.]{2,}$/.test(part)) { push(part.toLowerCase()); continue }
+    const cjk = part.replace(/[^\u4e00-\u9fa5]/g, '')
+    if (cjk.length < 2) continue
+    if (cjk.length <= 6) push(cjk)
+    for (let i = 0; i + 2 <= cjk.length; i += 1) push(cjk.slice(i, i + 2))
+  }
+  return out
+}
+
 function tokenize(text) {
   const clean = String(text || '').replace(/[^\u4e00-\u9fa5A-Za-z0-9+#.]+/g, ' ')
   const out = []
@@ -1077,7 +1109,8 @@ async function selfCheck(llm, route, text, video) {
         role: 'user',
         content: [{ type: 'text', text: `视频标题：${video.title}\n待发布评论：${text}` }],
       }],
-      maxTokens: 60,
+      // 60 给得太小：模型要是先吐一段思考，正文就一个字都不剩，于是被判 FAIL（真事故）
+      maxTokens: 200,
       temperature: 0,
     })) {
       if (chunk?.type === 'text-delta') parts.push(chunk.text)
@@ -1087,8 +1120,10 @@ async function selfCheck(llm, route, text, video) {
   }
   const out = parts.join('').trim()
   if (/^PASS/i.test(out)) return { ok: true, reason: '' }
+  // 空回复不算"内容有问题"，只算"这一关没干活"：放行但留痕，别把草稿全压死
+  if (!out) return { ok: true, reason: '', empty: true }
   const reason = out.replace(/^FAIL[:：]?\s*/i, '').slice(0, 60)
-  return { ok: false, reason: reason || '未通过自检' }
+  return { ok: false, reason: reason || '未通过自检', raw: out.slice(0, 80) }
 }
 
 /* ---------------- 风格闸：拦掉一看就不是真人写的 AI 腔 ---------------- */
@@ -1671,7 +1706,7 @@ function fitScore(state, video, digest) {
  * 权重与 fitScore 完全一致（标题 2 / 简介 1 / 字幕 1.5 / 画面 1 / 弹幕 0.6），
  * 这样两处口径统一，不会出现「@ 用的是一套分、评论贴合用的是另一套分」。
  */
-function contentProfile(video, digest) {
+function contentProfile(video, digest, { limit = 0 } = {}) {
   const sources = [
     { text: String(video?.title || ''), w: 2 },
     { text: String(video?.desc || ''), w: 1 },
@@ -1682,16 +1717,24 @@ function contentProfile(video, digest) {
   const weight = new Map()
   for (const s of sources) {
     if (!s.text) continue
-    for (const w of tokenize(s.text)) {
-      // 同一个词在多层出现就累加，但单层贡献不超过层权重（跟 fitScore 的 min(weight,12) 同思路）
+    const freq = new Map()
+    for (const w of contentTerms(s.text)) freq.set(w, (freq.get(w) || 0) + 1)
+    for (const [w, n] of freq) {
+      // 同一个词在多层出现就累加（上限 12，与 fitScore 的 min(weight,12) 同思路），
+      // 并在层内按词频加权：一条字幕里反复出现的词才是这条片子在讲的东西。
       const prev = weight.get(w) || 0
-      weight.set(w, Math.min(12, prev + s.w))
+      // 频次加权：出现 1 次就是层权重本身（1+log2(1)=1），2 次 → 2 倍，8 次 → 4 倍。
+      // 注意别写成 log2(n+1)：那样出现一次就翻倍，整把尺子的刻度会整体偏大一档。
+      const add = s.w * (1 + Math.log2(Math.max(1, n)))
+      weight.set(w, Math.min(12, prev + add))
     }
   }
-  return [...weight.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 40)
-    .map(([tag, weight]) => ({ tag, weight }))
+  const sorted = [...weight.entries()].sort((a, b) => b[1] - a[1])
+  // limit=0 表示不截断：**打分必须用全量词**。
+  // 曾经取 top 40 导致「游戏/科技」这类常用词被长字幕里同权重的生僻词挤出去，
+  // 结果说什么都算 0 分、重拟也没用（1.30.0 上线当天的真事故）。
+  const list = limit > 0 ? sorted.slice(0, limit) : sorted
+  return list.map(([tag, weight]) => ({ tag, weight }))
 }
 
 /**
@@ -1704,7 +1747,9 @@ function contentFit(video, digest, text) {
   if (!profile.length) return null
   const body = String(text || '').toLowerCase().trim()
   if (!body) return { score: 0, hits: [], ratio: 0 }
-  const words = tokenize(body)
+  // 评论一侧同样用 contentTerms：中文用二元组，长句才不会因为"整段超过 6 字"被丢掉
+  const words = contentTerms(body)
+  const bodyTerms = new Set(words)
 
   let raw = 0
   let totalWeight = 0
@@ -1714,7 +1759,8 @@ function contentFit(video, digest, text) {
     const t = String(tag).toLowerCase()
     if (!t) continue
     totalWeight += weight
-    const hit = body.includes(t) || words.some((x) => x.includes(t) || t.includes(x))
+    const hit = bodyTerms.has(t) || body.includes(t)
+      || words.some((x) => x.includes(t) || t.includes(x))
     if (!hit) continue
     raw += Math.min(weight, 12) * 1
     matchedWeight += weight
@@ -1828,9 +1874,10 @@ async function finalizeDraft(state, llm, route, video, draft) {
     if (!check.ok) {
       draft.status = 'held'
       draft.reason = check.reason
-      log('warn', `自检未过，压在草稿里：${check.reason}`)
+      log('warn', `自检未过，压在草稿里：${check.reason}${check.raw ? '（模型原话：' + check.raw + '）' : ''}`)
       return { held: check.reason, id: draft.id }
     }
+    if (check.empty) log('warn', '自检没返回内容（可能被截断），这条照常放行')
     log('info', '自检通过，自动发送')
   }
 
@@ -3237,6 +3284,19 @@ export function apply(ctx) {
         }
       }
 
+      if (action === 'check.try') {
+        // 只读诊断：拿一段评论跑一遍合规自检，看模型到底回了什么（不发任何东西）
+        const text = String(body.text || '').trim()
+        const bvid = String(body.bvid || '').trim() || (state.lastRun?.[0]?.bvid ?? '')
+        if (!text) return sendJson(res, 200, { ok: false, error: '需要 text' })
+        let video = { title: String(body.title || '').trim() }
+        if (!video.title && /^BV[0-9A-Za-z]{10}$/.test(bvid)) {
+          try { const v = await videoBrief(state, bvid); video = { title: v.title } } catch {}
+        }
+        const res2 = await selfCheck(llm, currentRoute(), text, video)
+        return sendJson(res, 200, { ok: true, text, videoTitle: video.title, check: res2 })
+      }
+
       if (action === 'content.fit') {
         // 只读诊断：一段文字跟这条视频「实际内容」有多贴合（复用的就是评论取材那套算法，不含字幕抓取）
         const bvid = String(body.bvid || '').trim() || (state.lastRun?.[0]?.bvid ?? '')
@@ -3247,7 +3307,7 @@ export function apply(ctx) {
         try {
           const v = await videoBrief(state, bvid)
           const digest = { subtitle: '', vision: '', danmaku: [] }
-          const profile = contentProfile(v, digest)
+          const profile = contentProfile(v, digest, { limit: 15 })
           const fit = contentFit(v, digest, text)
           return sendJson(res, 200, {
             ok: true,
@@ -3256,7 +3316,8 @@ export function apply(ctx) {
             text,
             score: fit ? fit.score : null,
             hits: fit ? fit.hits : [],
-            profileTop: profile.slice(0, 15).map((p) => `${p.tag}(${Math.round(p.weight * 10) / 10})`),
+            profileTop: profile.map((p) => `${p.tag}(${Math.round(p.weight * 10) / 10})`),
+            profileSize: contentProfile(v, digest).length,
           })
         } catch (error) {
           return sendJson(res, 200, { ok: false, error: String(error?.message || error) })
