@@ -288,6 +288,8 @@ window.__ModuleLoader__.load({
       const [ended, setEnded] = useState(false)
       const [logs, setLogs] = useState([])
       const [phaseInfo, setPhaseInfo] = useState(null)
+      /** 周报素材包（1.32.0）：最近一次生成的结果 { dir, plan } */
+      const [weekly, setWeekly] = useState(null)
       const seqRef = useRef(0)
       const logBox = useRef(null)
       const drag = useRef(null)
@@ -646,6 +648,111 @@ window.__ModuleLoader__.load({
 
       const patch = async (p) => {
         try { await call('save', { patch: p }) } catch (e) { setNote(String(e.message || e)) }
+      }
+
+      /* ---------------- 周报素材包（1.32.0） ---------------- */
+
+      /** 复制到剪贴板：优先 navigator.clipboard，退路是选中 textarea 再 execCommand */
+      const copyText = (text) => {
+        const done = () => setNote('已复制到剪贴板')
+        try {
+          if (navigator.clipboard?.writeText) {
+            navigator.clipboard.writeText(String(text || '')).then(done, () => setNote('复制失败，手动选一下文字'))
+            return
+          }
+        } catch {}
+        try {
+          const ta = document.createElement('textarea')
+          ta.value = String(text || '')
+          document.body.appendChild(ta)
+          ta.select()
+          document.execCommand('copy')
+          document.body.removeChild(ta)
+          done()
+        } catch { setNote('复制失败，手动选一下文字') }
+      }
+
+      /**
+       * 画封面：宿主里拿不到 Electron 窗口（hasBrowserWindow=false），
+       * 所以图由这里的 canvas 画好，再把 dataURL 交给宿主写盘 —— 中文由浏览器排版，最稳。
+       */
+      const drawCover = (plan) => {
+        const cv = document.createElement('canvas')
+        cv.width = 1920
+        cv.height = 1080
+        const g = cv.getContext('2d')
+        const s = plan?.stats || {}
+        const dark = true
+        const bg = g.createLinearGradient(0, 0, 1920, 1080)
+        bg.addColorStop(0, dark ? '#0b1220' : '#eef4ff')
+        bg.addColorStop(1, dark ? '#12203a' : '#dce7fb')
+        g.fillStyle = bg
+        g.fillRect(0, 0, 1920, 1080)
+
+        // 顶部小字
+        g.fillStyle = 'rgba(255,255,255,0.55)'
+        g.font = '600 34px "Microsoft YaHei", sans-serif'
+        g.fillText('白鲸台 · 一周实验记录', 120, 160)
+
+        // 主数字
+        g.fillStyle = '#ffffff'
+        g.font = '800 150px "Microsoft YaHei", sans-serif'
+        g.fillText(String(s.watchedCount ?? 0), 120, 380)
+        const wNum = g.measureText(String(s.watchedCount ?? 0)).width
+        g.font = '600 48px "Microsoft YaHei", sans-serif'
+        g.fillStyle = 'rgba(255,255,255,0.8)'
+        g.fillText('条', 120 + wNum + 18, 380)
+        g.fillText('它替我刷了一周 B站', 120 + wNum + 70, 380)
+
+        // 三行副数据
+        g.font = '600 46px "Microsoft YaHei", sans-serif'
+        g.fillStyle = 'rgba(255,255,255,0.9)'
+        const lines = [
+          `评论 ${s.commentCount ?? 0} 条 · @ 我 ${s.mentionCount ?? 0} 次`,
+          `学的方向：${(s.topInterest || []).slice(0, 3).join(' / ') || '—'}`,
+          s.peakHour == null ? '' : `最勤的时段：${String(s.peakHour).padStart(2, '0')}:00 前后`,
+        ].filter(Boolean)
+        lines.forEach((t, i) => g.fillText(t, 120, 500 + i * 78))
+
+        // 底部：工具名
+        g.fillStyle = 'rgba(255,255,255,0.35)'
+        g.font = '600 32px "Microsoft YaHei", sans-serif'
+        g.fillText('DeepSeek Harness 插件 · dsh-whale-panel', 120, 1000)
+        return cv.toDataURL('image/png')
+      }
+
+      const exportWeekly = async () => {
+        setBusy('weekly')
+        try {
+          const r = await call('weekly.export')
+          if (!r?.ok) { setNote(r?.error || '导出失败'); return }
+          setWeekly({ dir: r.dir, plan: r.plan })
+          setNote('素材包已导出')
+        } catch (e) {
+          setNote(String(e.message || e))
+        } finally { setBusy('') }
+      }
+
+      const saveCover = async () => {
+        if (!weekly?.plan) return
+        setBusy('weekly')
+        try {
+          const dataUrl = drawCover(weekly.plan)
+          const r = await call('weekly.saveCover', { dataUrl, dir: weekly.dir })
+          setNote(r?.ok ? `封面已存：${r.file}` : (r?.error || '封面保存失败'))
+        } catch (e) {
+          setNote(String(e.message || e))
+        } finally { setBusy('') }
+      }
+
+      const makeDynamic = async () => {
+        setBusy('weekly')
+        try {
+          const r = await call('dynamic.draft')
+          setNote(r?.ok ? '动态草稿已生成（还没发）' : (r?.error || '生成失败'))
+        } catch (e) {
+          setNote(String(e.message || e))
+        } finally { setBusy('') }
       }
 
       /**
@@ -1664,6 +1771,63 @@ window.__ModuleLoader__.load({
       /* ---------------- 记录页 ---------------- */
 
       const historyPage = h('div', { style: { display: 'grid', gap: 8 } },
+        // 投稿素材包（1.32.0）：把「它替你刷了什么」变成能直接发的素材
+        h('div', { style: css.card2 },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
+            h('span', { style: { ...css.secTitle, flex: 1 } }, '投稿素材包'),
+            h('span', { style: css.faint }, weekly ? '已生成' : '还没生成'),
+          ),
+          h('span', { style: css.faint },
+            '把这一周它替你刷了什么，变成能直接投稿的一套素材：标题 / 简介 / 标签 / 口播稿 / 封面 / 时间轴。'),
+          h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 4 } },
+            h('button', {
+              style: css.btnOn, disabled: busy === 'weekly',
+              onClick: exportWeekly,
+            }, busy === 'weekly' ? '导出中…' : '导出素材包'),
+            h('button', {
+              style: css.btn, disabled: busy === 'weekly' || !weekly,
+              onClick: saveCover,
+            }, '存封面 PNG'),
+            h('button', {
+              style: css.btn, disabled: busy === 'weekly',
+              onClick: makeDynamic,
+            }, '生成动态草稿'),
+          ),
+          weekly
+            ? h('div', { style: { display: 'grid', gap: 3, marginTop: 4 } },
+                h('span', { style: css.faint }, `目录：${weekly.dir || '（还没导出）'}`),
+                h('span', { style: css.faint },
+                  `这一周：看了 ${weekly.plan?.stats?.watchedCount ?? 0} 条 · 评论 ${weekly.plan?.stats?.commentCount ?? 0} 条 · @ ${weekly.plan?.stats?.mentionCount ?? 0} 次`),
+                h('span', { style: { ...css.faint, color: C.accent } },
+                  `标题：${weekly.plan?.title || ''}`),
+                h('textarea', {
+                  style: { ...css.area, minHeight: 96 },
+                  defaultValue: weekly.plan?.narration || '',
+                  onBlur: (e) => { weekly.plan.narration = e.target.value },
+                }),
+              )
+            : null,
+          (s.dynamicDrafts || []).length
+            ? h('div', { style: { display: 'grid', gap: 6, marginTop: 6 } },
+                (s.dynamicDrafts || []).slice(0, 3).map((d) => h('div', {
+                  key: d.id,
+                  style: { display: 'grid', gap: 4, padding: '7px 8px', borderRadius: 10, border: `1px solid ${C.line}`, background: C.bg },
+                },
+                  h('span', { style: css.faint },
+                    `动态草稿 · ${new Date(d.at).toLocaleString('zh-CN')}${d.published ? ' · 已发布' : ''}`),
+                  h('textarea', { style: { ...css.area, minHeight: 64 }, defaultValue: d.text }),
+                  h('div', { style: { display: 'flex', gap: 6, alignItems: 'center' } },
+                    h('button', { style: css.btn, onClick: () => copyText(d.text) }, '复制'),
+                    d.published
+                      ? h('span', { style: { ...css.faint, color: C.accent } }, '已发到 B站 动态')
+                      : h('span', { style: css.faint },
+                          s.dynamicPublishOn ? '总开关已开 · 发布会公开' : '总开关关着（只生成不发）'),
+                  ),
+                )),
+              )
+            : null,
+        ),
+
         // 它自己刷过什么：B站 那边改不了观看历史，所以至少在本机标清楚「哪条是它看的」
         h('div', { style: css.card2 },
           h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },

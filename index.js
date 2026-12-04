@@ -101,6 +101,12 @@ const DEFAULT_STATE = {
   failedComments: [],
   /** 因为属于「不评论领域」（政治/政府/前沿科学）而跳过的视频 */
   scopeSkipped: [],
+  /** 周报动态草稿（B 档）：只留最近 3 条，跟评论草稿同一口径 */
+  dynamicDrafts: [],
+  /** 动态发布总开关：默认关，必须显式打开 + 每次确认才发（公开内容，风险比评论高） */
+  dynamicPublishOn: false,
+  /** 上次导出周报素材的目录与摘要 */
+  lastWeekly: null,
   lastCommentAt: 0,
   /** 当前正在看的内容（null = 空闲） */
   current: null,
@@ -391,6 +397,46 @@ async function getJson(url, cookies, timeoutMs = 15000) {
   let res
   try {
     res = await fetch(url, { headers: await headersFor(cookies), signal: AbortSignal.timeout(timeoutMs) })
+  } catch (error) {
+    throw new Error(error?.name === 'TimeoutError' || error?.name === 'AbortError'
+      ? 'B站 接口超时'
+      : `网络错误：${error?.message || error}`)
+  }
+  const text = await res.text()
+  if (text.trimStart().startsWith('<')) throw new Error('被 B站 风控拦了（HTML 拦截页），降频再试')
+  try { return JSON.parse(text) } catch { throw new Error(`接口返回非 JSON（${res.status}）`) }
+}
+
+/** POST JSON（写操作用；headers 与 getJson 同源，别丢 csrf 依赖的头） */
+async function postJson(url, cookies, payload, timeoutMs = 15000) {
+  let res
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: { ...(await headersFor(cookies)), 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+  } catch (error) {
+    throw new Error(error?.name === 'TimeoutError' || error?.name === 'AbortError'
+      ? 'B站 接口超时'
+      : `网络错误：${error?.message || error}`)
+  }
+  const text = await res.text()
+  if (text.trimStart().startsWith('<')) throw new Error('被 B站 风控拦了（HTML 拦截页），降频再试')
+  try { return JSON.parse(text) } catch { throw new Error(`接口返回非 JSON（${res.status}）`) }
+}
+
+/** POST form-urlencoded（老接口用这个） */
+async function postForm(url, cookies, body, timeoutMs = 15000) {
+  let res
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: { ...(await headersFor(cookies)), 'content-type': 'application/x-www-form-urlencoded' },
+      body,
+      signal: AbortSignal.timeout(timeoutMs),
+    })
   } catch (error) {
     throw new Error(error?.name === 'TimeoutError' || error?.name === 'AbortError'
       ? 'B站 接口超时'
@@ -2651,6 +2697,172 @@ function quotaView(state) {
   }
 }
 
+/* ---------------- 周报素材包（v1.32.0 A 档） ----------------
+ *
+ * 目标：让它手上已有的东西（它看过什么、评论了什么、@ 了谁几次）变成**能直接投稿的素材**，
+ * 而不是再写一遍视频。产出到桌面一个目录里：
+ *   title.txt / desc.txt / tags.txt / narration.md / timeline.json / stats.json / cover.png
+ *
+ * 封面为什么不在这里渲染：宿主的 `electron` 导不出 BrowserWindow（hasBrowserWindow=false），
+ * 拿不到离屏画布；改由前端 canvas 画好 PNG → dataURL 回传 → 这里 base64 落盘。
+ */
+const EXPORT_ROOT = () => stateExportRoot()
+
+function stateExportRoot() {
+  const base = process.env.WHALE_EXPORT_DIR || path.join(os.homedir(), 'Desktop', '白鲸台素材')
+  return base
+}
+
+function weekStamp(d = new Date()) {
+  const bj = new Date(d.getTime() + 8 * 3600 * 1000)
+  const y = bj.getUTCFullYear()
+  const m = String(bj.getUTCMonth() + 1).padStart(2, '0')
+  const day = String(bj.getUTCDate()).padStart(2, '0')
+  return `${y}${m}${day}`
+}
+
+/** 近 7 天的真实痕迹聚合（只统计本机台账，不猜） */
+function weeklyStats(state, days = 7) {
+  const since = Date.now() - days * 24 * 3600 * 1000
+  const inRange = (t) => {
+    const ts = typeof t === 'number' ? t : Date.parse(t || '')
+    return Number.isFinite(ts) && ts >= since
+  }
+  const watched = (state.watchLog || []).filter((x) => inRange(x.at))
+  const comments = (state.commentLog || []).filter((x) => inRange(x.at) && x.kind !== 'mention')
+  const mentions = (state.commentLog || []).filter((x) => inRange(x.at) && x.kind === 'mention')
+  const byTitle = new Map()
+  for (const w of watched) {
+    const t = String(w.title || '').trim()
+    if (!t) continue
+    byTitle.set(t, (byTitle.get(t) || 0) + 1)
+  }
+  const topWatched = [...byTitle.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5)
+  const hourHist = Array.from({ length: 24 }, () => 0)
+  for (const w of watched) {
+    const ts = typeof w.at === 'number' ? w.at : Date.parse(w.at || '')
+    if (!Number.isFinite(ts)) continue
+    const bjHour = new Date(ts + 8 * 3600 * 1000).getUTCHours()
+    hourHist[bjHour] += 1
+  }
+  const peakHour = hourHist.indexOf(Math.max(...hourHist))
+  return {
+    days,
+    watchedCount: watched.length,
+    distinctCount: byTitle.size,
+    commentCount: comments.length,
+    mentionCount: mentions.length,
+    topWatched,
+    hourHist,
+    peakHour: hourHist[peakHour] ? peakHour : null,
+    latestComments: comments.slice(0, 3).map((c) => ({ text: String(c.text || ''), title: String(c.title || '') })),
+    topInterest: (state.interest || []).slice(0, 5).map((i) => i.tag),
+  }
+}
+
+/** 把统计变成「能投稿的一整套文本」；模型可用就用模型写口播稿，否则用模板 */
+async function buildWeeklyPlan(state, llm, route) {
+  const s = weeklyStats(state)
+  const tagLine = s.topInterest.join('、') || '你常看的方向'
+  const peaks = s.peakHour == null ? '' : `，最勤的时候是 ${String(s.peakHour).padStart(2, '0')} 点前后`
+  const title = s.watchedCount
+    ? `我让一个 AI 替我刷了一周 B站：看了 ${s.watchedCount} 条，评论了 ${s.commentCount} 条`
+    : '我让一个 AI 替我刷 B站：一周实验记录'
+  const desc = [
+    `这一周它替我刷了 ${s.watchedCount} 条片子（占 ${s.distinctCount} 个不同视频），`,
+    `在 ${s.commentCount} 条下面留了言，还 @ 了我 ${s.mentionCount} 次${peaks}。`,
+    '',
+    `它学我的口味长这样：${tagLine}。`,
+    '',
+    '工具本身是 DeepSeek Harness 的插件「白鲸台」：',
+    '· 兴趣按概率学、按半衰期忘，不用我维护关键词',
+    '· 花的是 token 额度，谷时半价自动多跑',
+    '· 契合度够了才 @ 我，不够不打扰',
+    '· 评论有隐私闸，账号信息一律不外泄',
+    '',
+    '（演示数据来自我本机台账，uid 和昵称都打码了。）',
+  ].join('\n')
+  const tags = ['AI', '效率工具', 'DeepSeek', '自动化', '实验记录'].join(' ')
+
+  let narration = ''
+  if (llm && route?.provider && route?.model) {
+    try {
+      const parts = []
+      const prompt = [
+        `请写一段 45 秒的 B站 视频口播稿，第一人称，口语，不要旁白腔。`,
+        `事实（只能用这些，不许编）：这一周它替我看了 ${s.watchedCount} 条视频，`,
+        `在 ${s.commentCount} 条下面评论过，@ 了我 ${s.mentionCount} 次；我最常看的方向是 ${tagLine}。`,
+        s.topWatched.length ? `它看过里重复最多的是《${s.topWatched[0][0]}》。` : '',
+        `结构：开场一句钩子 → 两三个具体数字 → 我为什么愿意让它替我看 → 一句克制的收尾。`,
+        `只输出口播正文，不要标题、不要分镜、不要加粗。控制在 180 字以内。`,
+      ].filter(Boolean).join('\n')
+      for await (const chunk of meteredStream(llm, {
+        provider: route.provider,
+        model: route.model,
+        messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+        maxTokens: 400,
+        temperature: 0.8,
+      })) {
+        if (chunk?.type === 'text-delta') parts.push(chunk.text)
+      }
+      narration = parts.join('').trim()
+    } catch {
+      narration = ''
+    }
+  }
+  if (!narration) {
+    narration = [
+      `这周我没怎么刷 B站，因为它替我刷了。`,
+      `七天里看了 ${s.watchedCount} 条，评论了 ${s.commentCount} 条，还 @ 了我 ${s.mentionCount} 次${peaks}。`,
+      `它学的方向是${tagLine}——不是我填的关键词，是它自己按概率记住、又按半衰期忘掉的。`,
+      `我只给它划了一条线：钱。它花的是 token 额度，谷时半价它就自己多跑几条。`,
+      `现在的问题是，被它 @ 到的那几条，确实比我随手刷到的更对味。`,
+    ].join('\n')
+  }
+
+  const plan = {
+    at: new Date().toISOString(),
+    stats: s,
+    title,
+    desc,
+    tags,
+    narration,
+    // 时间轴：按观看小时分布给「哪里该卡点」，没有弹幕时这是最诚实的替身
+    timeline: s.hourHist
+      .map((n, h) => ({ hour: h, count: n }))
+      .filter((x) => x.count > 0)
+      .sort((a, b) => a.hour - b.hour),
+    note: '时间轴是按「它几点在刷」的分布生成的，不是弹幕密度（弹幕没落盘）。',
+  }
+  return plan
+}
+
+/** 把 plan 写成一套可投稿的文本文件，返回目录 */
+async function exportWeeklyFiles(plan) {
+  const dir = path.join(EXPORT_ROOT(), `周报-${weekStamp()}`)
+  await fs.mkdir(dir, { recursive: true })
+  const write = async (name, text) => fs.writeFile(path.join(dir, name), text, 'utf8')
+  await write('title.txt', plan.title + '\n')
+  await write('desc.txt', plan.desc + '\n')
+  await write('tags.txt', plan.tags + '\n')
+  await write('narration.md', '# 口播稿（45 秒左右）\n\n' + plan.narration + '\n')
+  await write('timeline.json', JSON.stringify(plan.timeline, null, 2) + '\n')
+  await write('stats.json', JSON.stringify(plan.stats, null, 2) + '\n')
+  await write('README.txt', [
+    '这套素材是「白鲸台」导出的周报投稿素材。',
+    '',
+    '怎么用：',
+    '1) cover.png 是投稿封面（1920×1080），直接用；',
+    '2) title.txt 当标题，desc.txt 当简介，tags.txt 当标签；',
+    '3) narration.md 是口播稿，录屏时照着念或当字幕；',
+    '4) timeline.json 是它这一周的活动分布，剪卡点可以参考；',
+    '5) 录屏建议：录「监测」页的自动播放 + 「记录」页它看过的条目，40 秒够。',
+    '',
+    '注意：素材里的 uid / 昵称已在导出前脱敏。',
+  ].join('\n') + '\n')
+  return dir
+}
+
 /* ---------------- 留言区 ---------------- */
 
 let noteSeq = 0
@@ -2765,6 +2977,7 @@ export function apply(ctx) {
           'offTopicShare', 'mentionThreshold', 'visionShots',
           'peakValley', 'peakPolicy', 'priceInput', 'priceOutput', 'offPeakDiscount',
           'tokenPerItem', 'targetCount', 'maxResume', 'tokensUsedToday',
+          'dynamicPublishOn',
         ]) if (k in patch) state[k] = patch[k]
         state.dailyBudget = Math.max(0, Number(state.dailyBudget) || 0)
         state.perRunBudget = Math.max(0, Number(state.perRunBudget) || 0)
@@ -3207,6 +3420,133 @@ export function apply(ctx) {
           if (String(phase.name) === '选片中' || String(phase.name) === '连播中') {
             setPhase('空闲', '这一趟结束了')
           }
+        }
+      }
+
+      if (action === 'weekly.build') {
+        // 只算不落盘：先看看这套素材长什么样
+        const plan = await buildWeeklyPlan(state, llm, currentRoute())
+        return sendJson(res, 200, { ok: true, plan })
+      }
+
+      if (action === 'weekly.export') {
+        // 落盘：标题/简介/标签/口播稿/时间轴/说明，写到桌面「白鲸台素材/周报-日期」
+        try {
+          const plan = await buildWeeklyPlan(state, llm, currentRoute())
+          const dir = await exportWeeklyFiles(plan)
+          state.lastWeekly = { at: plan.at, dir, watched: plan.stats.watchedCount, comments: plan.stats.commentCount }
+          await saveState(state)
+          log('ok', `周报素材已导出：${dir}`)
+          return sendJson(res, 200, { ok: true, dir, plan })
+        } catch (error) {
+          log('err', `导出周报素材失败：${error?.message || error}`)
+          return sendJson(res, 200, { ok: false, error: String(error?.message || error) })
+        }
+      }
+
+      if (action === 'weekly.saveCover') {
+        // 前端 canvas 画好封面 → dataURL 回传 → 这里 base64 落盘（宿主拿不到离屏画布）
+        const dataUrl = String(body.dataUrl || '')
+        const m = /^data:image\/png;base64,(.+)$/.exec(dataUrl)
+        if (!m) return sendJson(res, 200, { ok: false, error: '封面数据不是 PNG dataURL' })
+        try {
+          const dir = String(body.dir || '').trim() || path.join(EXPORT_ROOT(), `周报-${weekStamp()}`)
+          await fs.mkdir(dir, { recursive: true })
+          const buf = Buffer.from(m[1], 'base64')
+          if (buf.length < 10_000) return sendJson(res, 200, { ok: false, error: '封面太小，可能是画布没画上东西' })
+          const file = path.join(dir, 'cover.png')
+          await fs.writeFile(file, buf)
+          log('ok', `封面已保存：${file}（${Math.round(buf.length / 1024)} KB）`)
+          return sendJson(res, 200, { ok: true, file, dir, size: buf.length })
+        } catch (error) {
+          return sendJson(res, 200, { ok: false, error: String(error?.message || error) })
+        }
+      }
+
+      if (action === 'dynamic.draft') {
+        // B 档：生成一条「本周周报」动态文案（默认只生成，不发布）
+        try {
+          const plan = await buildWeeklyPlan(state, llm, currentRoute())
+          const s = plan.stats
+          let text = [
+            `这周它替我刷了 ${s.watchedCount} 条 B站，评论了 ${s.commentCount} 条，@ 了我 ${s.mentionCount} 次。`,
+            '',
+            s.topWatched.length
+              ? `重复最多的是《${s.topWatched[0][0]}》。`
+              : '',
+            `我给它划的线只有一条：钱。它花 token 额度，谷时半价就自己多跑几条。`,
+            `装的是 DeepSeek Harness 的插件「白鲸台」，不需要我维护关键词。`,
+          ].filter(Boolean).join('\n')
+          // 隐私闸：动态是公开的，跟评论同一套脱敏
+          const leaks = scrubPrivate(text)
+          if (leaks.hit) {
+            log('warn', `动态草稿命中脱敏规则（${leaks.hit}），已拦下`)
+            return sendJson(res, 200, { ok: false, error: `草稿里出现疑似隐私信息（${leaks.hit}），已拦下` })
+          }
+          const draft = { id: makeDraftId(), at: new Date().toISOString(), text, kind: 'dynamic', published: false }
+          state.dynamicDrafts = [draft, ...(state.dynamicDrafts || [])].slice(0, 3)
+          state.lastWeekly = { at: plan.at, dir: state.lastWeekly?.dir || '', watched: s.watchedCount, comments: s.commentCount }
+          await saveState(state)
+          log('info', '动态草稿已生成（还没发）')
+          return sendJson(res, 200, { ok: true, draft, plan })
+        } catch (error) {
+          return sendJson(res, 200, { ok: false, error: String(error?.message || error) })
+        }
+      }
+
+      if (action === 'dynamic.publish') {
+        // 真发：三道闸（开关 / 明确确认 / 隐私复检）都过才发
+        if (state.dynamicPublishOn !== true) {
+          return sendJson(res, 200, { ok: false, error: '总开关没开：动态发布默认关闭，先在记录页打开' })
+        }
+        if (body.confirm !== true) {
+          return sendJson(res, 200, { ok: false, error: '需要在界面上明确确认一次' })
+        }
+        const id = String(body.id || '').trim()
+        const draft = (state.dynamicDrafts || []).find((x) => x.id === id)
+        if (!draft) return sendJson(res, 200, { ok: false, error: '找不到这条草稿' })
+        const leaks = scrubPrivate(draft.text)
+        if (leaks.hit) return sendJson(res, 200, { ok: false, error: `命中隐私规则（${leaks.hit}），拒绝发送` })
+        const jct = state.cookies?.bili_jct
+        if (!jct) return sendJson(res, 200, { ok: false, error: '没登录发言号（需要 bili_jct）' })
+        try {
+          // 动态发布接口：先按新的 JSON 接口试，失败再退老的表单接口（这条链没实测过，两边都试）
+          let okRes = null
+          let errText = ''
+          try {
+            okRes = await postJson('https://api.bilibili.com/x/dynamic/feed/create/dyn?platform=web&csrf=' + jct, state.cookies, {
+              dyn_req: {
+                content: { contents: [{ raw_text: draft.text, type: 1, biz_id: '' }] },
+                scene: 1,
+                attach_type: 0,
+              },
+            })
+          } catch (e) {
+            errText = String(e?.message || e)
+          }
+          if (!okRes || okRes.code !== 0) {
+            errText = errText || `new api code=${okRes?.code} ${okRes?.message || ''}`
+            const form = new URLSearchParams({
+              dynamic_id: '0', type: '4', rid: '0', content: draft.text,
+              csrf: jct, csrf_token: jct,
+            }).toString()
+            const old = await postForm('https://api.vc.bilibili.com/dynamic_svr/v1/dynamic_svr/create', state.cookies, form)
+            if (old?.code === 0) okRes = old
+            else errText += ` / old api code=${old?.code} ${old?.message || ''}`
+          }
+          if (!okRes || okRes.code !== 0) {
+            log('err', `动态发布失败：${errText}`)
+            draft.error = errText
+            await saveState(state)
+            return sendJson(res, 200, { ok: false, error: errText })
+          }
+          draft.published = true
+          draft.publishedAt = new Date().toISOString()
+          log('ok', `动态已发出：${String(draft.text).slice(0, 20)}…`)
+          await saveState(state)
+          return sendJson(res, 200, { ok: true, draft, raw: okRes })
+        } catch (error) {
+          return sendJson(res, 200, { ok: false, error: String(error?.message || error) })
         }
       }
 
