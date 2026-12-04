@@ -1020,9 +1020,27 @@ window.__ModuleLoader__.load({
           ),
           s.quota
             ? h('span', { style: css.faint },
-                `${s.quota.clock}（北京）· 有效单价 ¥${s.quota.effectivePerM}/百万 tokens · 原价 ¥${s.quota.mixedPerM}`)
+                `${s.quota.clock}（北京）· ${s.quota.offPeakLabel || ''} · 有效单价 ¥${s.quota.effectivePerM}/百万 tokens · 原价 ¥${s.quota.mixedPerM}`)
             : null,
-          h('span', { style: css.faint }, '谷时（00:30–08:30）自动按折扣算，同样的钱能跑更多内容'),
+          (s.peakValley !== false)
+            ? h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginTop: 2 } },
+                h('span', { style: { ...css.label, flex: 1 } }, '峰时怎么用时间'),
+                h('span', { style: css.faint }, s.quota?.nextRunWhy || ''),
+                ...[
+                  ['pause', '峰时休息'],
+                  ['slow', '降频'],
+                  ['off', '照常'],
+                ].map(([key, label]) => h('button', {
+                  style: {
+                    ...(String(s.peakPolicy || 'slow') === key ? css.btnOn : css.btn),
+                    fontSize: 10.5, padding: '2px 7px',
+                  },
+                  onClick: () => patch({ peakPolicy: key }),
+                }, label)),
+              )
+            : null,
+          h('span', { style: css.faint },
+            '谷时（00:30–08:30）自动按折扣算，同样的钱能跑更多内容；选「峰时休息」就把这活排到谷时，白天不空转。'),
         ),
 
         h('div', { style: css.card2 },

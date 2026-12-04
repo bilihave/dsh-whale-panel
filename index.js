@@ -64,6 +64,14 @@ const DEFAULT_STATE = {
   perRunBudget: 0.2,
   /** 峰谷模式：谷时单价打折，同样的钱能跑更多内容 */
   peakValley: true,
+  /**
+   * 峰时怎么用时间（1.31.0）：
+   *   'pause' 峰时休息，把活留到谷时（默认，最省）
+   *   'slow'  峰时降频（连播间隔 ×3）
+   *   'off'   峰时照常跑
+   * 以前这个开关只改了「额度怎么算」，运行节奏完全没变，等于峰谷没用上。
+   */
+  peakPolicy: 'slow',
   priceInput: 2,
   priceOutput: 8,
   offPeakDiscount: 0.5,
@@ -2539,13 +2547,66 @@ function beijingClock() {
 }
 
 /** DeepSeek 谷时：北京时间 00:30–08:30 */
+const OFFPEAK_START = 30      // 00:30
+const OFFPEAK_END = 510       // 08:30
+
 function isOffPeak() {
   const { minutes } = beijingClock()
-  return minutes >= 30 && minutes < 510
+  return minutes >= OFFPEAK_START && minutes < OFFPEAK_END
+}
+
+/**
+ * 谷时窗口「还剩多久 / 还有多久开始」（分钟）。
+ * 以前只有一个布尔，用户看不出离打折还有多久，也没法据此排期。
+ */
+function offPeakWindow() {
+  const { minutes, label } = beijingClock()
+  const off = minutes >= OFFPEAK_START && minutes < OFFPEAK_END
+  if (off) return { off: true, clock: label, untilStart: 0, untilEnd: OFFPEAK_END - minutes }
+  const untilStart = minutes < OFFPEAK_START
+    ? OFFPEAK_START - minutes
+    : (24 * 60 - minutes) + OFFPEAK_START
+  return { off: false, clock: label, untilStart, untilEnd: 0 }
+}
+
+/** 把分钟数说成人话：13 小时 20 分 / 45 分 */
+function humanMinutes(min) {
+  const m = Math.max(0, Math.round(Number(min) || 0))
+  if (m < 60) return `${m} 分`
+  const h = Math.floor(m / 60)
+  const r = m % 60
+  return r ? `${h} 小时 ${r} 分` : `${h} 小时`
+}
+
+/**
+ * 下一次连播该在多久之后跑 —— 1.31.0 的核心修复：让峰谷真的影响「用时」。
+ *
+ * 以前不管峰谷都固定 cruiseGapSec，峰谷只改了额度换算 → 白天照跑，折扣白拿。
+ * 现在按 peakPolicy：
+ *   pause  峰时干脆不跑，排到谷时开始（手动「刷一轮」不受限）
+ *   slow   峰时间隔 ×3，谷时 ÷2
+ *   off    完全按原间隔
+ */
+function planNextRun(state, now = Date.now()) {
+  const base = Math.max(10, Number(state.cruiseGapSec ?? 45)) * 1000
+  const w = offPeakWindow()
+  const policy = state.peakValley === false ? 'off' : String(state.peakPolicy || 'slow')
+  if (policy === 'off' || w.off) {
+    const ms = w.off && policy !== 'off' ? Math.max(10_000, Math.round(base / 2)) : base
+    const reason = !w.off ? '峰时·照常' : (policy === 'off' ? '谷时·原间隔' : '谷时·间隔减半')
+    return { ms, at: now + ms, reason }
+  }
+  if (policy === 'pause') {
+    // +30 秒，避免正好卡在 00:30:00 那一拍被判成峰时
+    const ms = Math.max(60_000, w.untilStart * 60_000 + 30_000)
+    return { ms, at: now + ms, reason: `峰时·休息中，${humanMinutes(w.untilStart)}后到谷时开工` }
+  }
+  return { ms: base * 3, at: now + base * 3, reason: '峰时·降频（间隔 ×3）' }
 }
 
 function priceInfo(state) {
-  const off = isOffPeak()
+  const w = offPeakWindow()
+  const off = w.off
   const discounted = state.peakValley !== false && off
   const factor = discounted ? Math.max(0.1, Math.min(1, Number(state.offPeakDiscount ?? 0.5))) : 1
   // 混合单价：输出占七成（¥/百万 token）
@@ -2555,7 +2616,14 @@ function priceInfo(state) {
     offPeak: off,
     discounted,
     factor,
-    clock: beijingClock().label,
+    clock: w.clock,
+    // 离打折还有多久 / 打折还剩多久（分钟）—— 前端拿它显示倒计时
+    untilOffPeakMin: w.untilStart,
+    offPeakLeftMin: w.untilEnd,
+    offPeakLabel: off
+      ? `谷时还剩 ${humanMinutes(w.untilEnd)}`
+      : `距谷时 ${humanMinutes(w.untilStart)}`,
+    peakPolicy: state.peakValley === false ? 'off' : String(state.peakPolicy || 'slow'),
     mixedPerM: Number(mixed.toFixed(2)),
     effectivePerM: Number(effective.toFixed(2)),
     perToken: effective / 1e6,
@@ -2569,12 +2637,17 @@ function quotaView(state) {
   const dailyTokens = Math.floor(Number(state.dailyBudget ?? 0) / perToken)
   const runTokens = Math.floor(Number(state.perRunBudget ?? 0) / perToken)
   const used = Number(state.tokensUsedToday ?? 0)
+  const plan = planNextRun(state)
   return {
     ...info,
     dailyTokens,
     runTokens,
     used,
     remainingTokens: Math.max(0, dailyTokens - used),
+    // 连播节奏：下一拍什么时候、为什么（峰时休息 / 谷时减半 / 照常）
+    nextGapMs: plan.ms,
+    nextRunWhy: plan.reason,
+    pausedPeak: info.peakPolicy === 'pause' && !info.offPeak && state.peakValley !== false,
   }
 }
 
@@ -2690,7 +2763,7 @@ export function apply(ctx) {
           'commentChance', 'replyChance', 'autoRun', 'autoRunMinutes', 'cruiseGapSec',
           'daysBack', 'styleGate', 'autoWatch', 'dwellSec', 'minWatchSec', 'visionFallback',
           'offTopicShare', 'mentionThreshold', 'visionShots',
-          'peakValley', 'priceInput', 'priceOutput', 'offPeakDiscount',
+          'peakValley', 'peakPolicy', 'priceInput', 'priceOutput', 'offPeakDiscount',
           'tokenPerItem', 'targetCount', 'maxResume', 'tokensUsedToday',
         ]) if (k in patch) state[k] = patch[k]
         state.dailyBudget = Math.max(0, Number(state.dailyBudget) || 0)
@@ -2742,6 +2815,15 @@ export function apply(ctx) {
           } else {
             log('info', `预算已更新，但额度仍不足：已用 ${qq.used} / 日额度 ${qq.dailyTokens}`)
           }
+        }
+
+        // 峰谷策略一改，连播的「下一拍」要立刻跟着重排：
+        // 否则从「峰时休息」切回「降频」时，nextRunAt 还停在明天 00:30，看起来像没生效。
+        if ('peakPolicy' in patch || 'peakValley' in patch || 'cruiseGapSec' in patch) {
+          const plan = planNextRun(state)
+          state.nextRunAt = plan.at
+          state.peakRestNote = plan.reason
+          log('ok', `连播按峰谷重排：${plan.reason}`)
         }
 
         // 把评论上限调大（或模式重新打开）→ 立刻解除"睡到明天"的封锁
@@ -2969,6 +3051,8 @@ export function apply(ctx) {
           return sendJson(res, 200, { ok: false, error: blocked, state: publicView(state) })
         }
         const q = quotaView(state)
+        // 记下这一轮开始时的单价系数：结算时按它算钱，跨峰谷边界才不会算错
+        state.runPriceFactor = q.factor
         const perItem = Number(state.tokenPerItem ?? 1200)
         const maxResume = Number(state.maxResume ?? 2)
         const runTokens = Math.min(q.runTokens || q.remainingTokens, q.remainingTokens)
@@ -3091,12 +3175,17 @@ export function apply(ctx) {
           state.tokensUsedThisRun = used.total
           if (used.total > 0) {
             state.tokensUsedToday = Number(state.tokensUsedToday || 0) + used.total
-            state.spentToday = Number((state.tokensUsedToday * priceInfo(state).perToken).toFixed(4))
+            // ⚠️ 按**这一轮开始时的单价**结算：一轮可能跨过峰谷边界（00:30 前后），
+            //    用结算时刻的单价会把谷时那半截按峰时算、或者反过来（1.31.0 之前就是这样）。
+            const f = Number(state.runPriceFactor)
+            const factor = Number.isFinite(f) && f > 0 ? f : priceInfo(state).factor
+            const mixed = Number(state.priceInput ?? 2) * 0.3 + Number(state.priceOutput ?? 8) * 0.7
+            state.spentToday = Number((state.tokensUsedToday * (mixed * factor) / 1e6).toFixed(4))
             state.lastRunUsage = {
               input: used.input, output: used.output, total: used.total,
-              calls: used.calls, at: new Date().toISOString(),
+              calls: used.calls, factor, at: new Date().toISOString(),
             }
-            log('info', `本轮真实消耗 ${used.total} tokens（输入 ${used.input} / 输出 ${used.output}，${used.calls} 次调用）`)
+            log('info', `本轮真实消耗 ${used.total} tokens（输入 ${used.input} / 输出 ${used.output}，${used.calls} 次调用，按 ${Math.round(factor * 100)}% 单价结算）`)
           } else {
             // 一次模型都没调（比如额度用完了、没选到新片）→ 不记账
             state.lastRunUsage = { input: 0, output: 0, total: 0, calls: 0, at: new Date().toISOString() }
@@ -3109,7 +3198,10 @@ export function apply(ctx) {
             state.nextRunAt = nextBeijingMidnight()
             state.capBlockedDay = today()
           } else {
-            state.nextRunAt = Date.now() + gapMs
+            // 按峰谷排期：峰时休息就排到谷时开始，谷时则把间隔减半
+            const after = planNextRun(state)
+            state.nextRunAt = after.at
+            state.peakRestNote = after.reason
           }
           try { await saveState(state) } catch {}
           if (String(phase.name) === '选片中' || String(phase.name) === '连播中') {
@@ -3557,6 +3649,28 @@ export function apply(ctx) {
           return
         }
 
+        // 峰时休息（peakPolicy='pause'）：把整轮排到谷时开始，白天不再空转。
+        // 手动「刷一轮」走 run 接口，不经过这里，所以随时能强制跑一轮。
+        const plan = planNextRun(state)
+        // 自愈：之前被排到很远（比如切过峰时休息），但现在策略允许跑 → 把下一拍拉回计划时间
+        const stale = Number(state.nextRunAt || 0) > Date.now() + plan.ms + 60_000
+        const capLocked = String(state.capBlockedDay || '') === today()
+        if (stale && !capLocked) {
+          state.nextRunAt = plan.at
+          state.peakRestNote = plan.reason
+          await saveState(state)
+        }
+        if (plan.ms > Math.max(gapMs, Number(state.cruiseGapSec ?? 45) * 1000 * 3)) {
+          if (Number(state.nextRunAt || 0) < Date.now() + plan.ms - 60_000) {
+            state.nextRunAt = plan.at
+            state.peakRestNote = plan.reason
+            await saveState(state)
+            setPhase('峰时休息', `${plan.reason}`)
+            log('info', `连播改成按峰谷排期：${plan.reason}`)
+          }
+          return
+        }
+
         const due = Number(state.nextRunAt || 0)
           || (Number(state.lastAutoRunAt || 0) + gapMs)
         if (Date.now() < due) return
@@ -3587,7 +3701,7 @@ export function apply(ctx) {
 
         const fresh = await loadState()
         fresh.runningSince = 0
-        fresh.nextRunAt = Date.now() + gapMs
+        fresh.nextRunAt = planNextRun(fresh).at
         if (out?.error && /评论额度/.test(out.error)) {
           fresh.nextRunAt = nextBeijingMidnight()
           fresh.capBlockedDay = today()
