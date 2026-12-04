@@ -44,12 +44,21 @@ const FULL = {
   priceInput: 2, priceOutput: 8, peakValley: true, offPeakDiscount: 0.5,
   styleGate: true, selfCheck: true, commentChance: 0.6, replyChance: 0.5,
   commentLearn: { count: 40, avgLen: 22, emojiRate: 0.2 },
+  // 草稿两条：一条带贴合度（1.30.0 新字段）、一条被自检压住，用来覆盖这两个分支
+  drafts: [
+    { id: 'd1', bvid: 'BV1aa', aid: 1, title: '一条带贴合度的草稿', author: 'UP', text: '这条评论接着评论区那个点说的', at: new Date(now - 60000).toISOString(), status: 'ready', source: 'model', seenComments: 40, atName: 'demo-owner', material: 'subtitle', matchScore: 0.62, matchHits: ['剪辑', '开场'] },
+    { id: 'd2', bvid: 'BV1bb', aid: 2, title: '一条被自检压住的草稿', author: 'UP2', text: '自检没过的草稿', at: new Date(now - 120000).toISOString(), status: 'held', reason: '太像 AI 写的', source: 'model', seenComments: 0, material: 'title', matchScore: null, matchHits: [] },
+  ],
 }
 const CAP = { ...FULL, commentedToday: 10, commentDailyCap: 10, nextRunAt: now + 3_600_000, capBlockedDay: '2026-10-29' }
 const PAUSED = { ...FULL, paused: true, runningSince: 0, nextRunAt: 0 }
 const ST = scene === 'cap' ? CAP : (scene === 'paused' ? PAUSED : (scene === 'full' ? FULL : null))
 
 const store = {}
+// 探针支持 `--tab=notes|monitor|run|learn`：页签是字符串型 useState，布尔强制技巧对它无效，
+// 只能从 localStorage 预置（客户端就是这么恢复页签的）。
+const tabArg = process.argv.find((a) => a.startsWith('--tab='))
+if (tabArg) store['dsh-whale-panel:tab'] = tabArg.slice('--tab='.length)
 global.window = {
   localStorage: {
     getItem: (k) => (k in store ? store[k] : null),
@@ -141,8 +150,10 @@ try {
 let nodes = 0
 const seen = new Set()
 const bad = []
+let texts = ''
 const walk = (n, trail) => {
-  if (n === null || n === undefined || typeof n === 'boolean' || typeof n === 'string' || typeof n === 'number') return
+  if (n === null || n === undefined || typeof n === 'boolean') return
+  if (typeof n === 'string' || typeof n === 'number') { texts += String(n) + '\u0000'; return }
   if (Array.isArray(n)) { n.forEach((c, i) => walk(c, trail + '[' + i + ']')); return }
   if (!n.$$el) { bad.push(trail + ' → 不是元素：' + typeof n); return }
   nodes += 1
@@ -159,3 +170,23 @@ if (bad.length) {
   process.exit(1)
 }
 console.log(`OK [${scene}] 元素节点 ${nodes} 个，无非法类型`)
+
+// `--dump=路径`：把整棵树里的文字导出成 UTF-8 文件（中文走命令行会被 GBK 搞坏，所以用文件核对文案）
+const dumpArg = process.argv.find((a) => a.startsWith('--dump='))
+if (dumpArg) {
+  const out = dumpArg.slice('--dump='.length)
+  fs.writeFileSync(out, texts.split('\u0000').filter((t) => t.trim()).join('\n'), 'utf8')
+  console.log(`· 已导出界面文字：${out}`)
+}
+
+// `--grep=文本`：顺便确认某段 UI 文案真的渲染出来了（改文案时用来防「写了但没显示」）
+const grepArg = process.argv.find((a) => a.startsWith('--grep='))
+if (grepArg) {
+  const needle = grepArg.slice('--grep='.length)
+  const hits = texts.split('\u0000').filter((t) => t.includes(needle))
+  if (!hits.length) {
+    console.error(`✗ 界面里没有「${needle}」`)
+    process.exit(1)
+  }
+  console.log(`✓ 命中「${needle}」：${hits.slice(0, 3).map((t) => t.trim()).join(' | ')}`)
+}

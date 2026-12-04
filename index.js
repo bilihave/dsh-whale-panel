@@ -1665,6 +1665,87 @@ function fitScore(state, video, digest) {
   }
 }
 
+/**
+ * 视频材料的「内容词画像」—— 就是把 fitScore 里那张来源权重表反过来用：
+ * 以前是「拿主人画像去比视频」，现在是「拿视频内容去比一段文字」。
+ * 权重与 fitScore 完全一致（标题 2 / 简介 1 / 字幕 1.5 / 画面 1 / 弹幕 0.6），
+ * 这样两处口径统一，不会出现「@ 用的是一套分、评论贴合用的是另一套分」。
+ */
+function contentProfile(video, digest) {
+  const sources = [
+    { text: String(video?.title || ''), w: 2 },
+    { text: String(video?.desc || ''), w: 1 },
+    { text: String(digest?.subtitle || ''), w: 1.5 },
+    { text: String(digest?.vision || ''), w: 1 },
+    { text: (digest?.danmaku || []).map((d) => d.text || d).join(' '), w: 0.6 },
+  ]
+  const weight = new Map()
+  for (const s of sources) {
+    if (!s.text) continue
+    for (const w of tokenize(s.text)) {
+      // 同一个词在多层出现就累加，但单层贡献不超过层权重（跟 fitScore 的 min(weight,12) 同思路）
+      const prev = weight.get(w) || 0
+      weight.set(w, Math.min(12, prev + s.w))
+    }
+  }
+  return [...weight.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 40)
+    .map(([tag, weight]) => ({ tag, weight }))
+}
+
+/**
+ * 一段文字（评论 / 草稿）跟这条视频**实际内容**贴不贴合（0–1）。
+ * 算法与 fitScore 同构：双向包含命中 → 按词权重累加 → sigmoid 压到 0–1。
+ * 返回 null 表示「无从判断」（视频压根没取到内容词，比如标题只有符号）。
+ */
+function contentFit(video, digest, text) {
+  const profile = contentProfile(video, digest)
+  if (!profile.length) return null
+  const body = String(text || '').toLowerCase().trim()
+  if (!body) return { score: 0, hits: [], ratio: 0 }
+  const words = tokenize(body)
+
+  let raw = 0
+  let totalWeight = 0
+  let matchedWeight = 0
+  const hits = []
+  for (const { tag, weight } of profile) {
+    const t = String(tag).toLowerCase()
+    if (!t) continue
+    totalWeight += weight
+    const hit = body.includes(t) || words.some((x) => x.includes(t) || t.includes(x))
+    if (!hit) continue
+    raw += Math.min(weight, 12) * 1
+    matchedWeight += weight
+    hits.push(tag)
+  }
+  if (!raw) return { score: 0, hits: [], ratio: 0 }
+  const score = 1 - Math.exp(-raw / 6)
+  return {
+    score: Math.min(1, score),
+    hits: hits.slice(0, 5),
+    ratio: totalWeight ? matchedWeight / totalWeight : 0,
+  }
+}
+
+const pct = (x) => `${Math.round((Number(x) || 0) * 100)}%`
+
+/** 草稿只留最近 N 条，更早的自动删掉。
+ *  主人 2026-12-04：「废弃文稿超过三条之前的自动删除」——界面本来就只展示 3 条，
+ *  存 20 条只会让 state.json 越滚越大，还会让「处理积压草稿」抓到很旧的一条。 */
+const DRAFT_KEEP = 3
+
+function pruneDrafts(state, keep = DRAFT_KEEP) {
+  const list = Array.isArray(state.drafts) ? state.drafts : []
+  if (list.length <= keep) return 0
+  const sorted = [...list].sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')))
+  state.drafts = sorted.slice(0, keep)
+  const dropped = sorted.length - keep
+  log('info', `草稿只留最近 ${keep} 条，自动清掉 ${dropped} 条旧稿`)
+  return dropped
+}
+
 /** 按概率决定要不要单独发一条 @ 提醒（不写进正文）。
  *  但「主人可能喜欢」这一刀是先决条件：契合度不到阈值，掷骰子都不掷。 */
 async function decideMention(state, video, digest) {
@@ -1822,8 +1903,28 @@ async function runAutoComment(state, llm, route, item, attachments) {
   const digest = await videoDigest(state, v, llm, route, attachments)
   log('info', `取材：${digest.layer}`)
   let text = buildDraftText(state, v)
+  let source = 'template'
+  let fit = null
   const ai = await composeComment(llm, route, state, v, comments, digest)
-  if (ai) text = ai
+  if (ai) { text = ai; source = 'model' }
+
+  // 贴合度复核：有字幕/弹幕（说明拿到了具体内容）却接不上任何具体词 → 再拟一次，取高的那版。
+  // 只重拟一次，避免把额度烧在反复自我否定上。
+  fit = contentFit(v, digest, text)
+  const hasContent = Boolean(digest.subtitle || (digest.danmaku || []).length || digest.vision)
+  if (ai && hasContent && fit && fit.score < 0.3) {
+    log('info', `贴合度偏低（${pct(fit.score)}），再拟一次`)
+    const retry = await composeComment(llm, route, state, v, comments, digest)
+    if (retry) {
+      const fit2 = contentFit(v, digest, retry)
+      if (fit2 && fit2.score > fit.score) {
+        log('ok', `重拟更贴合：${pct(fit.score)} → ${pct(fit2.score)}`)
+        text = retry
+        fit = fit2
+      }
+    }
+  }
+  if (fit) log('info', `贴合度 ${pct(fit.score)}（命中 ${fit.hits.join('、') || '—'}）`)
 
   // 只有「主人可能喜欢」（契合度过阈值）才会单独发一条 @ 提醒
   const atName = await decideMention(state, v, digest)
@@ -1831,8 +1932,9 @@ async function runAutoComment(state, llm, route, item, attachments) {
   const draft = {
     id: makeDraftId(), bvid: v.bvid, aid: v.aid, title: v.title, author: v.author,
     text, at: new Date().toISOString(), status: 'ready',
-    source: ai ? 'model' : 'template', seenComments: comments.length,
+    source, seenComments: comments.length,
     atName, material: digest.layer, digest,
+    matchScore: fit ? fit.score : null, matchHits: fit ? fit.hits : [],
   }
 
   // 草稿永远自动生成；概率只决定「要不要真发」
@@ -1844,7 +1946,8 @@ async function runAutoComment(state, llm, route, item, attachments) {
     }
   }
 
-  state.drafts = [draft, ...(state.drafts || [])].slice(0, 20)
+  state.drafts = [draft, ...(state.drafts || [])]
+  pruneDrafts(state)
   return finalizeDraft(state, llm, route, v, draft)
 }
 
@@ -1962,28 +2065,39 @@ async function composeComment(llm, route, state, video, comments, digest = null)
     for (const c of comments) for (const t of tokenize(c.text)) freq.set(t, (freq.get(t) || 0) + 1)
     const phrases = [...freq.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([t]) => t)
 
-    // 热门 6 条 + 最新 6 条：既知道整体在看什么，也知道现在在说什么
-    const byLike = [...comments].sort((a, b) => b.like - a.like).slice(0, 6)
-    const byTime = [...comments].sort((a, b) => (b.at || 0) - (a.at || 0)).slice(0, 6)
+    // 选材顺序（1.30.0 起）：先按「跟视频实际内容的贴合度」排，再补高赞/最新
+    // —— 沿用 contentFit（与 fitScore 同一套权重与 sigmoid），不再只按点赞和时间。
+    const scored = comments
+      .map((c) => ({ c, fit: contentFit(video, digest, c.text) }))
+      .map((x) => ({ ...x, s: x.fit ? x.fit.score : 0 }))
+    const byFit = [...scored].sort((a, b) => b.s - a.s).slice(0, 6)
+    const byLike = [...scored].sort((a, b) => (b.c.like || 0) - (a.c.like || 0)).slice(0, 3)
+    const byTime = [...scored].sort((a, b) => (b.c.at || 0) - (a.c.at || 0)).slice(0, 3)
     const picked = []
     const seen = new Set()
-    for (const c of [...byLike, ...byTime]) {
+    for (const item of [...byFit, ...byLike, ...byTime]) {
+      const { c } = item
       if (seen.has(c.text)) continue
       seen.add(c.text)
-      picked.push(c)
+      picked.push(item)
     }
 
     lines.push('')
-    lines.push(`【④评论区现状（这是你要接的讨论；共 ${comments.total || total} 条，这里给 ${picked.length} 条：按热度+按最新混合）】`)
+    lines.push(`【④评论区现状（这是你要接的讨论；共 ${comments.total || total} 条，这里给 ${picked.length} 条：按「贴合视频内容」+ 高赞 + 最新混合）】`)
     lines.push(`整体风格：平均 ${avg} 字，带表情 ${emoji} 条，高频词：${phrases.join('、') || '无'}`)
-    for (const c of picked) {
-      const tail = c.like >= 50 ? `（${c.like} 赞，高赞）` : (c.like > 0 ? `（${c.like} 赞）` : '（新评论）')
-      lines.push(`- 「${c.text}」${tail}`)
+    for (const { c, s } of picked) {
+      const tags = []
+      if (s >= 0.5) tags.push(`贴合 ${pct(s)}`)
+      if ((c.like || 0) >= 50) tags.push(`${c.like} 赞`)
+      else if ((c.like || 0) > 0) tags.push(`${c.like} 赞`)
+      if (!tags.length) tags.push('新评论')
+      lines.push(`- 「${c.text}」（${tags.join(' · ')}）`)
     }
     lines.push('')
-    lines.push('写之前先在脑子里过一遍：这堆评论在聊哪个具体的点？最容易接的是哪一句？')
-    lines.push('然后写**一条接在上面某个点后面的评论**：可以补充角度、接个梗、或者对不同看法给出理由；')
-    lines.push('开头最好直接落在那个具体的点上（比如回一句他们提到的情节/槽点），不要先来一段总结。')
+    lines.push('写之前先在脑子里过一遍：这些评论里哪几条是真的在说视频里的某个具体东西（情节/画面/台词/槽点）？')
+    lines.push('优先接**贴合度高的那几条**——它们才代表视频实际讲了什么。只有「赞」没有内容的梗，接的时候别当成主要内容。')
+    lines.push('然后写**一条接在上面某个点后面的评论**：补充角度、接个梗、或对不同看法给出理由；')
+    lines.push('开头直接落在那个具体的点上（比如回一句他们提到的情节/槽点），不要先来一段总结。')
   } else {
     lines.push('')
     lines.push('评论区目前没有任何可参考的讨论（新视频）。这条视频的评论优先级最低——')
@@ -3027,14 +3141,18 @@ export function apply(ctx) {
           let source = 'template'
           const ai = await composeComment(llm, currentRoute(), state, v, comments, digest)
           if (ai) { text = ai; source = 'model' }
+          const fit = contentFit(v, digest, text)
           const atName = await decideMention(state, v, digest)
           setPhase('空闲', source === 'model' ? '评论已拟好' : '模型不可用，用了模板')
+          if (fit) log('info', `贴合度 ${pct(fit.score)}（命中 ${fit.hits.join('、') || '—'}）`)
           const draft = {
             id: makeDraftId(), bvid, aid: v.aid, title: v.title, author: v.author,
             text, at: new Date().toISOString(), status: 'ready', source,
             seenComments: comments.length, atName, material: digest.layer, digest,
+            matchScore: fit ? fit.score : null, matchHits: fit ? fit.hits : [],
           }
-          state.drafts = [draft, ...(state.drafts || [])].slice(0, 20)
+          state.drafts = [draft, ...(state.drafts || [])]
+          pruneDrafts(state)
           log('info', `生成草稿（${source === 'model' ? '模型' : '模板'}）：${draft.text.slice(0, 24)}…`)
           const outcome = await finalizeDraft(state, llm, currentRoute(), v, draft)
           await saveState(state)
@@ -3113,6 +3231,32 @@ export function apply(ctx) {
             freshCount: comments.freshCount ?? null,
             byLike,
             byTime,
+          })
+        } catch (error) {
+          return sendJson(res, 200, { ok: false, error: String(error?.message || error) })
+        }
+      }
+
+      if (action === 'content.fit') {
+        // 只读诊断：一段文字跟这条视频「实际内容」有多贴合（复用的就是评论取材那套算法，不含字幕抓取）
+        const bvid = String(body.bvid || '').trim() || (state.lastRun?.[0]?.bvid ?? '')
+        const text = String(body.text || '').trim()
+        if (!/^BV[0-9A-Za-z]{10}$/.test(bvid)) {
+          return sendJson(res, 200, { ok: false, error: '需要一个 bvid（或先跑一轮）' })
+        }
+        try {
+          const v = await videoBrief(state, bvid)
+          const digest = { subtitle: '', vision: '', danmaku: [] }
+          const profile = contentProfile(v, digest)
+          const fit = contentFit(v, digest, text)
+          return sendJson(res, 200, {
+            ok: true,
+            bvid,
+            title: v.title,
+            text,
+            score: fit ? fit.score : null,
+            hits: fit ? fit.hits : [],
+            profileTop: profile.slice(0, 15).map((p) => `${p.tag}(${Math.round(p.weight * 10) / 10})`),
           })
         } catch (error) {
           return sendJson(res, 200, { ok: false, error: String(error?.message || error) })
@@ -3307,11 +3451,15 @@ export function apply(ctx) {
       try {
         await cleanupStaleTmp()
         const st = await loadState()
+        let dirty = false
         if (st.runningSince) {
           st.runningSince = 0
           st.nextRunAt = 0
-          await saveState(st)
+          dirty = true
         }
+        // 开机顺手清理历史积压草稿（1.30.0 之前存 20 条，用户要求只留最近 3 条）
+        if (pruneDrafts(st)) dirty = true
+        if (dirty) await saveState(st)
       } catch {}
     })()
     const id = setInterval(async () => {

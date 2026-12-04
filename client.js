@@ -1254,6 +1254,15 @@ window.__ModuleLoader__.load({
                       },
                         h('span', { style: css.faint },
                           `${String(d.title || '').slice(0, 22)} · ${d.author || ''}`),
+                        typeof d.matchScore === 'number'
+                          ? h('span', {
+                              style: {
+                                ...css.faint,
+                                color: d.matchScore >= 0.5 ? C.accent : undefined,
+                                opacity: 1,
+                              },
+                            }, `贴合视频内容 ${Math.round(d.matchScore * 100)}%${d.matchHits?.length ? ' · ' + d.matchHits.slice(0, 3).join('、') : ''}`)
+                          : null,
                         d.atName
                           ? h('span', { style: { ...css.faint, color: C.accent } },
                               `发出后再单独发一条「@${d.atName} 想让你看看这个」`)
