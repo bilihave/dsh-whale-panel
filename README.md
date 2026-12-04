@@ -17,7 +17,7 @@
 > 记录页一眼能看出「哪条是它看的」。
 > **它不越界发言**：政治 / 政府政策 / 前沿科学三类话题，写死三层闸门，一律不评价。
 
-当前版本：**1.31.0** · 许可证：MIT · 宿主：DeepSeek Harness 0.2.x
+当前版本：**1.31.1** · 许可证：MIT · 宿主：DeepSeek Harness 0.2.x
 
 **三句话看懂它：**
 
@@ -34,16 +34,23 @@
 | 不承诺站外什么都能播 | 受 UP 主嵌入开关与防盗链限制，这里只保证**状态可观测** |
 | 不评价政治 / 政府 / 前沿科学 | 三层闸门写死在代码里（见「评论条例」一节） |
 
-## 截图（欢迎 PR）
+## 实机演示（真机截图，账号信息已打码）
 
-> 📷 我这边不方便录屏，所以先留位：`docs/screenshots/` 已开好，**欢迎社区提交截图 / 录屏**。
-> 想看的样子：学习页画像的字号变化、运行页的「金额 → token」实时换算、
-> 监测台事件流、标题栏总开关拨到「已关闭」、记录页「它看过的 N 条」。
+> 都是 DSH 桌面版 0.2.x 上实拍的。**昵称 / UID 已遮盖，登录二维码整块替换成说明框**——
+> 打码口径写在 [`docs/screenshots/README.md`](docs/screenshots/README.md)。
 
-<!-- 待补充：learn.png · run.png · monitor.gif · power-off.png -->
-
-怎么截、遮哪些隐私、命名规则见 [`docs/screenshots/README.md`](docs/screenshots/README.md)。
-**截图请务必打码 UID / 昵称 / 二维码**——那是账号，不是演示素材。
+<table>
+<tr>
+<td width="33%"><img src="https://raw.githubusercontent.com/bilihave/dsh-whale-panel/main/docs/screenshots/01-learn.png" alt="学习页：兴趣画像"><br><sub><b>学习</b> · 画像词大小随权重；半衰期、自动学习概率</sub></td>
+<td width="33%"><img src="https://raw.githubusercontent.com/bilihave/dsh-whale-panel/main/docs/screenshots/02-run.png" alt="运行页：峰谷与预算"><br><sub><b>运行</b> · 距谷时 13 小时 47 分 · 单价 ¥6.2/百万 · 峰时三档策略</sub></td>
+<td width="33%"><img src="https://raw.githubusercontent.com/bilihave/dsh-whale-panel/main/docs/screenshots/03-monitor.png" alt="监测页：播放与事件流"><br><sub><b>监测</b> · 正在看的那条 + 2:12 / 5:24 进度 + 事件流开关</sub></td>
+</tr>
+<tr>
+<td width="33%"><img src="https://raw.githubusercontent.com/bilihave/dsh-whale-panel/main/docs/screenshots/04-history.png" alt="记录页：看过的与已发评论"><br><sub><b>记录</b> · 「它看过的」带 <code>plugin</code> 标记 · 已发评论带 rpid</sub></td>
+<td width="33%"><img src="https://raw.githubusercontent.com/bilihave/dsh-whale-panel/main/docs/screenshots/05-comment-settings.png" alt="运行页下半：评论区设置"><br><sub><b>评论区设置</b> · 档位 / 每天几条 / 最少看够多久 / 风格闸</sub></td>
+<td width="33%"><sub>更多截图欢迎 PR，口径见 <a href="docs/screenshots/README.md">docs/screenshots/README.md</a></sub></td>
+</tr>
+</table>
 
 > 📖 面向使用者的完整说明（安装、五个页签、五个公式、接口清单、已知边界、B站 接口实测）
 > 见 [`docs/使用手册.md`](docs/使用手册.md)；开发踩坑见 [`docs/dev-notes.md`](docs/dev-notes.md)。
