@@ -718,7 +718,8 @@ window.__ModuleLoader__.load({
         g.fillStyle = 'rgba(255,255,255,0.35)'
         g.font = '600 32px "Microsoft YaHei", sans-serif'
         g.fillText('DeepSeek Harness 插件 · dsh-whale-panel', 120, 1000)
-        return cv.toDataURL('image/png')
+        // 用 JPEG 0.92 输出：1920×1080 的 PNG dataURL 能到 2MB+，会撑爆桥接接口的体积上限
+        return cv.toDataURL('image/jpeg', 0.92)
       }
 
       const exportWeekly = async () => {
@@ -1787,7 +1788,7 @@ window.__ModuleLoader__.load({
             h('button', {
               style: css.btn, disabled: busy === 'weekly' || !weekly,
               onClick: saveCover,
-            }, '存封面 PNG'),
+            }, '存封面图'),
             h('button', {
               style: css.btn, disabled: busy === 'weekly',
               onClick: makeDynamic,

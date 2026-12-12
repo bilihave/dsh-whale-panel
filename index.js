@@ -308,7 +308,9 @@ async function readJsonBody(req) {
   let size = 0
   for await (const chunk of req) {
     size += chunk.length
-    if (size > 1024 * 1024) throw new Error('body too large')
+    // 上限 12 MB：封面是前端 canvas 画的 PNG dataURL，1920×1080 很容易超 1 MB
+    // （以前卡在 1 MB，导致「存封面 PNG」静默失败 —— 请求根本没进业务逻辑）
+    if (size > 12 * 1024 * 1024) throw new Error('body too large')
     chunks.push(chunk)
   }
   if (!chunks.length) return {}
@@ -3466,14 +3468,16 @@ export function apply(ctx) {
       if (action === 'weekly.saveCover') {
         // 前端 canvas 画好封面 → dataURL 回传 → 这里 base64 落盘（宿主拿不到离屏画布）
         const dataUrl = String(body.dataUrl || '')
-        const m = /^data:image\/png;base64,(.+)$/.exec(dataUrl)
-        if (!m) return sendJson(res, 200, { ok: false, error: '封面数据不是 PNG dataURL' })
+        // 允许 png 和 jpeg：前端为了控制体积默认用 jpeg（1920×1080 的 PNG 能到 2 MB+）
+        const m = /^data:image\/(png|jpeg|jpg);base64,(.+)$/.exec(dataUrl)
+        if (!m) return sendJson(res, 200, { ok: false, error: '封面数据不是 png/jpeg 的 dataURL' })
+        const ext = m[1] === 'png' ? 'png' : 'jpg'
         try {
           const dir = String(body.dir || '').trim() || path.join(EXPORT_ROOT(), `周报-${weekStamp()}`)
           await fs.mkdir(dir, { recursive: true })
-          const buf = Buffer.from(m[1], 'base64')
-          if (buf.length < 10_000) return sendJson(res, 200, { ok: false, error: '封面太小，可能是画布没画上东西' })
-          const file = path.join(dir, 'cover.png')
+          const buf = Buffer.from(m[2], 'base64')
+          if (buf.length < 5000) return sendJson(res, 200, { ok: false, error: '封面太小，可能是画布没画上东西' })
+          const file = path.join(dir, 'cover.' + ext)
           await fs.writeFile(file, buf)
           log('ok', `封面已保存：${file}（${Math.round(buf.length / 1024)} KB）`)
           return sendJson(res, 200, { ok: true, file, dir, size: buf.length })

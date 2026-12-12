@@ -17,7 +17,7 @@
 > 记录页一眼能看出「哪条是它看的」。
 > **它不越界发言**：政治 / 政府政策 / 前沿科学三类话题，写死三层闸门，一律不评价。
 
-当前版本：**1.32.0** · 许可证：MIT · 宿主：DeepSeek Harness 0.2.x
+当前版本：**1.32.1** · 许可证：MIT · 宿主：DeepSeek Harness 0.2.x
 
 **三句话看懂它：**
 
@@ -426,7 +426,7 @@ UID / 数字 ID、昵称、手机号、邮箱、住址、IP、证件号、本机
 
 - **导出素材包** → 桌面 `白鲸台素材\周报-YYYYMMDD\` 下生成
   `title.txt` / `desc.txt` / `tags.txt` / `narration.md`（45 秒口播稿）/ `timeline.json` /
-  `stats.json` / `cover.png`（1920×1080）/ `README.txt`（怎么用这套素材 + 录屏建议）。
+  `stats.json` / `cover.jpg`（1920×1080）/ `README.txt`（怎么用这套素材 + 录屏建议）。
 - **存封面 PNG**：封面由插件前端用 canvas 画（宿主里 `electron` 导不出 `BrowserWindow`，
   拿不到离屏画布），画好把 dataURL 回传，宿主写盘。中文排版交给浏览器，最稳。
 - **生成动态草稿**：一条「这周它替你刷了 N 条、评论 M 条、@ 你 K 次」的动态文案，
