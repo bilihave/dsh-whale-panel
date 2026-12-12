@@ -2760,9 +2760,27 @@ function weeklyStats(state, days = 7) {
   }
 }
 
+/**
+ * 「本周代表作」要给公开动态看，不能挑到引流/擦边标题（1.32.0 实测踩到：
+ * 它挑中了《热舞视频，喜欢的点点关注，感谢大家的支持！！！》，公开出去像营销号）。
+ * 规则很直白：命中引流/擦边词的直接跳过；剩下的取最长（信息量最大）的那条。
+ */
+const SPAMMY_TITLE = /点点关注|点个关注|感谢大家的?支持|一键三连|加群|进群|私信|领取|福利|资源|热舞|擦边|女大|私房|写真|哥哥|老铁|美女|性感|颜值|素人|甜妹|御姐|丝袜|清凉|诱惑/
+
+function pickShowcaseTitle(topWatched) {
+  const safe = (topWatched || [])
+    .map(([title, times]) => ({ title: String(title || '').trim(), times }))
+    // 公开素材只放「有信息量且没有擦边/引流味」的标题：太短、命中黑名单都不要
+    .filter((x) => x.title.length >= 12 && !SPAMMY_TITLE.test(x.title))
+  if (!safe.length) return ''
+  safe.sort((a, b) => (b.times - a.times) || (b.title.length - a.title.length))
+  return safe[0].title
+}
+
 /** 把统计变成「能投稿的一整套文本」；模型可用就用模型写口播稿，否则用模板 */
 async function buildWeeklyPlan(state, llm, route) {
   const s = weeklyStats(state)
+  const showcase = pickShowcaseTitle(s.topWatched)
   const tagLine = s.topInterest.join('、') || '你常看的方向'
   const peaks = s.peakHour == null ? '' : `，最勤的时候是 ${String(s.peakHour).padStart(2, '0')} 点前后`
   const title = s.watchedCount
@@ -2792,7 +2810,7 @@ async function buildWeeklyPlan(state, llm, route) {
         `请写一段 45 秒的 B站 视频口播稿，第一人称，口语，不要旁白腔。`,
         `事实（只能用这些，不许编）：这一周它替我看了 ${s.watchedCount} 条视频，`,
         `在 ${s.commentCount} 条下面评论过，@ 了我 ${s.mentionCount} 次；我最常看的方向是 ${tagLine}。`,
-        s.topWatched.length ? `它看过里重复最多的是《${s.topWatched[0][0]}》。` : '',
+        showcase ? `它看过里重复最多的是《${showcase}》。` : '',
         `结构：开场一句钩子 → 两三个具体数字 → 我为什么愿意让它替我看 → 一句克制的收尾。`,
         `只输出口播正文，不要标题、不要分镜、不要加粗。控制在 180 字以内。`,
       ].filter(Boolean).join('\n')
@@ -2823,6 +2841,7 @@ async function buildWeeklyPlan(state, llm, route) {
   const plan = {
     at: new Date().toISOString(),
     stats: s,
+    showcase,
     title,
     desc,
     tags,
@@ -3471,8 +3490,8 @@ export function apply(ctx) {
           let text = [
             `这周它替我刷了 ${s.watchedCount} 条 B站，评论了 ${s.commentCount} 条，@ 了我 ${s.mentionCount} 次。`,
             '',
-            s.topWatched.length
-              ? `重复最多的是《${s.topWatched[0][0]}》。`
+            s.topWatched.length && plan.showcase
+              ? `重复最多的是《${plan.showcase}》。`
               : '',
             `我给它划的线只有一条：钱。它花 token 额度，谷时半价就自己多跑几条。`,
             `装的是 DeepSeek Harness 的插件「白鲸台」，不需要我维护关键词。`,
@@ -3510,31 +3529,23 @@ export function apply(ctx) {
         const jct = state.cookies?.bili_jct
         if (!jct) return sendJson(res, 200, { ok: false, error: '没登录发言号（需要 bili_jct）' })
         try {
-          // 动态发布接口：先按新的 JSON 接口试，失败再退老的表单接口（这条链没实测过，两边都试）
-          let okRes = null
-          let errText = ''
-          try {
-            okRes = await postJson('https://api.bilibili.com/x/dynamic/feed/create/dyn?platform=web&csrf=' + jct, state.cookies, {
+          // ⚠️ 只用新的 JSON 接口，**绝不回退老接口**（2026-12-12 实测教训）：
+          //    老的 dynamic_svr/create 传错 csrf 也返回 code 0，并把 content 当图片动态发出去
+          //    （type=4 = 图片，结果发了一条 0 图 0 字的空动态）。新接口会老实报 -111 CSRF 校验失败。
+          //    宁可失败给用户看，也不能"看起来成功"地发垃圾。
+          const okRes = await postJson(
+            'https://api.bilibili.com/x/dynamic/feed/create/dyn?platform=web&csrf=' + jct,
+            state.cookies,
+            {
               dyn_req: {
                 content: { contents: [{ raw_text: draft.text, type: 1, biz_id: '' }] },
                 scene: 1,
                 attach_type: 0,
               },
-            })
-          } catch (e) {
-            errText = String(e?.message || e)
-          }
+            },
+          )
           if (!okRes || okRes.code !== 0) {
-            errText = errText || `new api code=${okRes?.code} ${okRes?.message || ''}`
-            const form = new URLSearchParams({
-              dynamic_id: '0', type: '4', rid: '0', content: draft.text,
-              csrf: jct, csrf_token: jct,
-            }).toString()
-            const old = await postForm('https://api.vc.bilibili.com/dynamic_svr/v1/dynamic_svr/create', state.cookies, form)
-            if (old?.code === 0) okRes = old
-            else errText += ` / old api code=${old?.code} ${old?.message || ''}`
-          }
-          if (!okRes || okRes.code !== 0) {
+            const errText = `code=${okRes?.code} ${okRes?.message || ''}`.trim()
             log('err', `动态发布失败：${errText}`)
             draft.error = errText
             await saveState(state)
