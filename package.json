@@ -1,6 +1,6 @@
 {
   "name": "dsh-whale-panel",
-  "version": "1.33.0",
+  "version": "1.33.1",
   "type": "module",
   "description": "白鲸台 · DeepSeek Harness 常驻浮窗：顶部 B站/抖音 双平台切换。B站那半边按概率学习兴趣、按半衰期淡忘、在 token 额度内挑片、契合度达标才 @ 你；抖音那半边用无头 Edge（CDP）看画面、读真实进度、写评论草稿。两套账号与草稿完全分开，政治/政府/前沿科学一律不评价。",
   "keywords": [

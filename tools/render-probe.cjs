@@ -12,7 +12,9 @@
 const fs = require('fs')
 const path = require('path')
 
-const CLIENT = path.join(__dirname, '..', 'client.js')
+const CLIENT = process.env.WHALE_CLIENT
+  || (process.argv.find((a) => a.startsWith('--client=')) || '').slice(9)
+  || path.join(__dirname, '..', 'client.js')
 const scene = process.argv[2] || 'empty'
 const code = fs.readFileSync(CLIENT, 'utf8')
 
@@ -92,12 +94,34 @@ const fakeNulls = [
 // 面板默认是收起的（只剩一个「鲸」小图标）。要体检面板本体，就得把第一个
 // 布尔 useState 强制成 true（client.js 里第一个就是 open，见 useState(false)）。
 // 探针加 --open 才这么做，默认保留真实行为，方便顺便验证「开机默认收起」。
-const forceOpen = process.argv.includes('--open')
+let forceOpen = process.argv.includes('--open')
 let boolStateCount = 0
+// hook 计数：只统计「当前正在渲染的组件叫 Panel」时的调用。
+// 用它抓一类真事故（1.33.0）——把 useCallback 写在 `if (!open) return 小图标` 之后，
+// 一展开就多跑一个 hook，React 直接抛错、整个浮窗被摘掉。桩本身不校验 hook 顺序，
+// 所以要靠「收起时 Panel 的 hook 数」和「展开时 Panel 的 hook 数」必须相等来兜。
+let hookOwner = ''
+let hookCalls = 0
+class ProbeComponent {
+  constructor(props) {
+    this.props = props || {}
+    this.state = {}
+  }
+
+  setState(patch) {
+    const next = typeof patch === 'function' ? patch(this.state, this.props) : patch
+    this.state = { ...this.state, ...(next || {}) }
+  }
+}
+ProbeComponent.prototype.isReactComponent = {}
+
+const countHook = () => { if (hookOwner === 'Panel') hookCalls += 1 }
 
 const React = {
   createElement: h,
+  Component: ProbeComponent,
   useState: (init) => {
+    countHook()
     let v
     if (typeof init === 'function') v = init()
     else if (init === null) { v = fakeNulls[nullCount] ?? null; nullCount += 1 }
@@ -110,10 +134,10 @@ const React = {
     }
     return [v, () => {}]
   },
-  useRef: (v) => ({ current: v }),
-  useEffect: () => {},
-  useMemo: (f) => f(),
-  useCallback: (f) => f,
+  useRef: (v) => { countHook(); return { current: v } },
+  useEffect: () => { countHook() },
+  useMemo: (f) => { countHook(); return f() },
+  useCallback: (f) => { countHook(); return f },
   Fragment: 'fragment',
 }
 
@@ -147,9 +171,33 @@ if (!Comp) {
   process.exit(1)
 }
 
+/** 调用一个组件（类组件要 new，函数组件直接调）；错误边界类的边界行为也一并模拟 */
+const runComp = (type, props) => {
+  const prevOwner = hookOwner
+  hookOwner = (type && type.name) || 'fn'
+  try {
+    if (type.prototype && type.prototype.isReactComponent) {
+      const inst = new type(props || {})
+      if (typeof type.getDerivedStateFromError === 'function') {
+        // 近似 React 的行为：先按正常渲染，抛错后带 err 状态再渲染一次
+        try {
+          return inst.render()
+        } catch (e) {
+          inst.state = { ...inst.state, ...type.getDerivedStateFromError(e) }
+          return inst.render()
+        }
+      }
+      return inst.render()
+    }
+    return type(props || {})
+  } finally {
+    hookOwner = prevOwner
+  }
+}
+
 let tree
 try {
-  tree = Comp({})
+  tree = runComp(Comp, {})
 } catch (e) {
   console.error('Panel() 渲染抛错：\n' + e.stack)
   process.exit(1)
@@ -167,11 +215,14 @@ const walk = (n, trail) => {
   nodes += 1
   if (seen.has(n)) return
   seen.add(n)
-  // 函数组件就地执行一遍：这样内层组件（抖音分区、图标、开关）真有毛病也能在这里炸出来
+  // 组件就地执行一遍：这样内层组件（抖音分区、图标、开关）真有毛病也能在这里炸出来
   if (typeof n.type === 'function') {
     let inner
     try {
-      inner = n.type(n.props || {})
+      // 子元素要放进 props.children 再交给组件：错误边界就是靠 this.props.children 往下渲染的
+      const props = { ...(n.props || {}) }
+      if (n.children && n.children.length) props.children = n.children
+      inner = runComp(n.type, props)
     } catch (e) {
       bad.push(trail + '>' + (n.type.name || 'fn') + ' 渲染抛错：' + (e && e.message))
       return
@@ -189,6 +240,42 @@ if (bad.length) {
   console.error('发现非法节点：\n' + bad.join('\n'))
   process.exit(1)
 }
+
+// hook 数一致性检查（只在 --open 时做）：收起 / 展开两个状态下 Panel 的 hook 数必须一样多,
+// 否则就是「hook 写在 if (!open) return 之后」那类致命 bug。
+if (forceOpen) {
+  const walkExec = (n) => {
+    if (n === null || n === undefined || typeof n !== 'object') return
+    if (Array.isArray(n)) { n.forEach(walkExec); return }
+    if (!n.$$el) return
+    if (typeof n.type === 'function') {
+      const props = { ...(n.props || {}) }
+      if (n.children && n.children.length) props.children = n.children
+      let inner
+      try { inner = runComp(n.type, props) } catch { return }
+      walkExec(inner)
+      return
+    }
+    ;(n.children || []).forEach(walkExec)
+  }
+  const measure = (open) => {
+    forceOpen = open
+    hookCalls = 0
+    boolStateCount = 0
+    nullCount = 0
+    walkExec(runComp(Comp, {}))
+    return hookCalls
+  }
+  const expanded = measure(true)
+  const collapsed = measure(false)
+  forceOpen = true
+  if (collapsed !== expanded) {
+    console.error(`✗ hook 数不一致：收起时 ${collapsed} 个、展开时 ${expanded} 个 ——`
+      + '\n  说明有 hook 写在 `if (!open) return` 之后，真机上点开就会抛错并把浮窗整块摘掉。')
+    process.exit(1)
+  }
+}
+
 console.log(`OK [${scene}] 元素节点 ${nodes} 个，无非法类型`)
 
 // `--html=路径`：把整棵树序列化成静态 HTML，方便用无头浏览器截图核对视觉
@@ -206,7 +293,11 @@ if (htmlArg) {
     if (typeof n === 'string' || typeof n === 'number') return esc(n)
     if (Array.isArray(n)) return n.map(ser).join('')
     if (!n.$$el) return ''
-    if (typeof n.type === 'function') return ser(n.type(n.props || {}))
+    if (typeof n.type === 'function') {
+      const props = { ...(n.props || {}) }
+      if (n.children && n.children.length) props.children = n.children
+      return ser(runComp(n.type, props))
+    }
     const props = n.props || {}
     let attrs = ''
     for (const [k, v] of Object.entries(props)) {

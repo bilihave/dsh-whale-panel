@@ -1265,11 +1265,15 @@ window.__ModuleLoader__.load({
       }
 
       // 切换平台：界面立刻换，同时把选择写回宿主 state（重启后还是这个平台）
-      const switchMode = useCallback((m) => {
+      // ⚠️ 这里**不能**用 useCallback —— 它在 `if (!open) return 小图标` 之后，
+      //    一展开就多跑一个 hook，React 会报「Rendered more hooks than during the previous render」，
+      //    然后整个 overlay 被 DSH 的错误边界摘掉：表现就是「点一下浮窗就没了」。
+      //    2026-12-13 真事故，别再改回去。
+      const switchMode = (m) => {
         const next = m === 'douyin' ? 'douyin' : 'bili'
         setPlat(next)
         call('save', { patch: { platform: next === 'douyin' ? 'douyin' : 'bilibili' } }).catch(() => {})
-      }, [call])
+      }
 
       const s = st || {}
       const spent = Number(s.spentToday || 0)
@@ -2361,7 +2365,7 @@ window.__ModuleLoader__.load({
               ? h('span', { style: { ...css.pill, color: s.loggedIn ? C.accent : C.sub } },
                   s.loggedIn ? '在线' : '未登录')
               : null,
-            plat === 'bili' && pendingNotes
+            plat === 'bili' && pendingNotes > 0
               ? h('span', { style: { ...css.pill, color: AMBER, background: rgba(AMBER, 0.12), borderColor: rgba(AMBER, 0.28) } }, `${pendingNotes} 条待回`)
               : null,
           ),
@@ -2482,12 +2486,66 @@ window.__ModuleLoader__.load({
     }
 
 
+    /* ---------------- 出错兜底（1.33.1） ----------------
+     * 真事故：1.33.0 我在 `if (!open) return 小图标` 之后加了 useCallback，
+     * 一展开就多跑一个 hook → React 报 hooks 数量不一致 → DSH 的错误边界把**整个浮窗**摘掉，
+     * 表现就是 主人说的「一点就没了」。
+     * 修法有两层：① 那个 useCallback 改回普通函数；② 这里套一层自己的错误边界，
+     * 以后任何渲染异常都只在浮窗里显示一行红字，而不是让浮窗凭空消失。
+     */
+    class PanelBoundary extends React.Component {
+      constructor(props) {
+        super(props)
+        this.state = { err: '' }
+      }
+
+      static getDerivedStateFromError(error) {
+        return { err: String((error && error.message) || error) }
+      }
+
+      componentDidCatch(error) {
+        try { console.error('[白鲸台] 界面渲染出错：', error) } catch {}
+      }
+
+      render() {
+        if (!this.state.err) return this.props.children
+        const dark = Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches)
+        const C = PALETTE[dark ? 'dark' : 'light']
+        const btn = {
+          padding: '5px 10px', borderRadius: 9, border: `1px solid ${C.line}`,
+          background: 'transparent', color: C.ink, font: 'inherit', fontSize: 11.5, cursor: 'pointer',
+        }
+        return h('div', {
+          style: {
+            position: 'fixed', right: 22, bottom: 96, width: 340, zIndex: 9998,
+            borderRadius: 16, padding: 14, display: 'grid', gap: 8,
+            background: C.glass, border: `1px solid ${C.line}`, boxShadow: C.shadow,
+            color: C.ink, pointerEvents: 'auto',
+            backdropFilter: 'blur(18px) saturate(160%)', WebkitBackdropFilter: 'blur(18px) saturate(160%)',
+            font: '12.5px/1.6 system-ui,-apple-system,"Segoe UI","PingFang SC",sans-serif',
+          },
+        },
+          h('div', { style: { fontWeight: 650, color: AMBER } }, '白鲸台界面出错了'),
+          h('div', { style: { color: C.sub, wordBreak: 'break-all', maxHeight: 120, overflow: 'auto' } }, this.state.err),
+          h('div', { style: { color: C.faint, fontSize: 11 } },
+            '其它功能不受影响。先点「重试」，还不行就重载页面；这段红字可以直接发给我。'),
+          h('div', { style: { display: 'flex', gap: 8 } },
+            h('button', { style: btn, onClick: () => this.setState({ err: '' }) }, '重试'),
+            h('button', {
+              style: btn,
+              onClick: () => { try { window.location.reload() } catch {} },
+            }, '重载页面'),
+          ),
+        )
+      }
+    }
+
     return {
       inject: ['slots'],
       apply(ctx) {
         ctx.slots.inject('shell.overlay', () => ctx.slots.register({
           name: 'shell.overlay', id: 'whale-panel', order: 60, label: '白鲸台',
-        }, Panel))
+        }, () => h(PanelBoundary, null, h(Panel))))
       },
     }
   },
