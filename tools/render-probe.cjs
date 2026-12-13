@@ -288,9 +288,17 @@ console.log(`OK [${scene}] 元素节点 ${nodes} 个，无非法类型`)
 const htmlArg = process.argv.find((a) => a.startsWith('--html='))
 if (htmlArg) {
   const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+  // React 会把样式里的数字当 px 处理，这里必须跟着补单位，否则 width:18 / gap:8 这种都是无效 CSS，
+  // 预览图就会缺间距、缺尺寸（2026-12-14 踩过：迷你开关轨道宽度 18 直接塌成 0，看不见）。
+  const UNITLESS = new Set([
+    'fontweight', 'opacity', 'zindex', 'lineheight', 'flex', 'flexgrow', 'flexshrink',
+    'order', 'zoom', 'animationiterationcount', 'columncount', 'gridrow', 'gridcolumn',
+    'tabsize', 'orphans', 'widows', 'fillopacity', 'stopopacity', 'aspectratio',
+  ])
   const cssText = (o) => Object.entries(o || {}).map(([k, v]) => {
     if (v === null || v === undefined || typeof v === 'function') return ''
     const key = k.replace(/[A-Z]/g, (m) => '-' + m.toLowerCase())
+    if (typeof v === 'number' && v !== 0 && !UNITLESS.has(key)) return `${key}:${v}px;`
     return `${key}:${String(v)};`
   }).join('')
   const VOID = new Set(['img', 'input', 'br', 'hr', 'meta', 'link', 'source'])

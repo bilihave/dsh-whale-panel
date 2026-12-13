@@ -39,7 +39,17 @@ if (!HTML || !OUT) {
   const realH = Math.min(Number(h) || H, 4000)
   await cdp.send('Emulation.setDeviceMetricsOverride', { width: W, height: realH, deviceScaleFactor: 2, mobile: false })
   await sleep(400)
-  const s = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true })
+  // `--clip=x,y,w,h --scale=4`：只截一小块并放大，用来核对小控件（标题栏那种）
+  const clipArg = opt('clip', '')
+  let shotParams = { format: 'png', captureBeyondViewport: true }
+  if (clipArg) {
+    const [cx, cy, cw, ch] = clipArg.split(',').map(Number)
+    shotParams = {
+      format: 'png',
+      clip: { x: cx, y: cy, width: cw, height: ch, scale: Number(opt('scale', '4')) },
+    }
+  }
+  const s = await cdp.send('Page.captureScreenshot', shotParams)
   fs.mkdirSync(path.dirname(path.resolve(OUT)), { recursive: true })
   fs.writeFileSync(OUT, Buffer.from(s.data, 'base64'))
   console.log('[2]', OUT, (fs.statSync(OUT).size / 1024).toFixed(1) + ' KB', `(${W}x${realH} @2x)`)

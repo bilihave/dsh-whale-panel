@@ -3141,8 +3141,8 @@ export function apply(ctx) {
           state.nextRunAt = 0
           setPhase('已关闭', '总开关关着，什么都不做')
           log('warn', '总开关：已关闭（B站 + 抖音 一起停）')
-          // 关就是关：连无头浏览器一起收掉，别让它留在后台继续放视频
-          if (dySession) dySession.shutdown().catch(() => {})
+          // 关就是关：连无头浏览器一起收掉，别让它留在后台继续放视频（await 到真收完再回话）
+          if (dySession) await dySession.shutdown().catch(() => {})
         } else {
           state.nextRunAt = 0 // 立刻允许下一拍开跑
           state.capBlockedDay = ''
@@ -3197,12 +3197,29 @@ export function apply(ctx) {
             state.nextRunAt = 0
             setPhase('已关闭', '总开关关着，什么都不做')
             log('warn', '总开关：已关闭（B站 + 抖音 一起停）')
-            if (dySession) dySession.shutdown().catch(() => {})
+            if (dySession) await dySession.shutdown().catch(() => {})
           } else {
             state.nextRunAt = 0
             state.capBlockedDay = ''
             setPhase('空闲', '总开关：已开启')
             log('ok', '总开关：已开启')
+          }
+        }
+
+        // 平台一切换就按「互斥」处理（主人 2026-12-14：抖音、B站 不应该同时运行）
+        // ⚠️ 存的值是 'bilibili' / 'douyin'（不是 'bili'），别拿 'bili' 去比 —— 比错过一次。
+        if ('platform' in patch) {
+          const nextPlat = state.platform === 'douyin' ? 'douyin' : 'bili'
+          if (nextPlat === 'bili') {
+            // 回到 B站：把抖音那只无头浏览器收掉，别在后台继续放（要 await，不然前端紧接着问还是「在跑」）
+            if (dySession) await dySession.shutdown().catch(() => {})
+            state.runningSince = 0
+            state.nextRunAt = 0
+          } else {
+            // 去抖音：B站 那一轮记账清零，连播循环看到 platform 就不会再启动
+            state.runningSince = 0
+            state.nextRunAt = 0
+            log('info', '切到抖音：B站 连播已让位（两个平台不同时跑）')
           }
         }
 
@@ -3757,7 +3774,7 @@ export function apply(ctx) {
 
       /* ---------------- 抖音（CDP 驱动无头浏览器） ----------------
        * 只读：看画面、读进度、扫一次码拿登录态。
-       * 这一组不受总开关管 —— 总开关管的是 B 站那套自动连播，抖音这里全是手点的。
+       * 抖音这边全是手点的；总开关是全局的（关了 `dy.*` 也会被挡，只放行 dy.stop）。
        */
       if (action.startsWith('dy.')) {
         const sub = action.slice(3)
@@ -3773,6 +3790,9 @@ export function apply(ctx) {
               return sendJson(res, 200, { ok: false, error: r.error, snap: r.snap, url: r.url, awemeId: r.awemeId })
             }
             state.platform = 'douyin'
+            // 打开抖音作品也算「进抖音模式」：B站 那一轮的记账清零，保证两边不同时跑
+            state.runningSince = 0
+            state.nextRunAt = 0
             state.dy = {
               awemeId: r.awemeId || '', url: r.url || '',
               title: r.snap?.title || '', author: r.snap?.author || '', at: Date.now(),
@@ -4276,6 +4296,9 @@ export function apply(ctx) {
       try {
         const state = await loadState()
         if (!state.autoRun || state.paused) return
+        // 两个平台**不许同时跑**（主人 2026-12-14）：面板停在抖音时，B站 的连播整条不启动。
+        // 抖音那边是手动点开作品、宿主起无头浏览器，两边同时干活会抢资源也说不清是谁在动。
+        if (state.platform === 'douyin') return
         const gap = Math.max(10, Number(state.cruiseGapSec ?? 45))
         const gapMs = gap * 1000
 
@@ -4408,6 +4431,8 @@ export function apply(ctx) {
       try {
         const state = await loadState()
         if (!state.autoRun || state.paused) return
+        // 停在抖音时 B站 的自动换片也停（两个平台不同时跑）
+        if (state.platform === 'douyin') return
         if (!state.autoWatch) return
         if (!state.current) return
         // 界面正在播（20 秒内有心跳）→ 让位，交给界面自己到点换，别两边抢

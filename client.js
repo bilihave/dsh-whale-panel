@@ -202,22 +202,57 @@ window.__ModuleLoader__.load({
           boxShadow: `0 10px 26px ${rgba(C.accent, 0.4)}`, fontWeight: 700,
           backdropFilter: 'blur(10px)',
         },
-        /* ---------------- 平台切换（1.33.0 / 1.33.3 改成小字） ----------------
-         * 和总开关同一层级：标题栏里一行小字「B站 | 抖音 · 运行中」。
-         * 切成抖音后总开关本来就用不上，做成大胶囊反而是累赘（主人原话）。
+        /* ---------------- 平台切换（1.33.0 / 1.33.5 小开关样式） ----------------
+         * 和总开关同一层级，都在标题栏里，但**做成两个小开关**：
+         *   [ B站 | 抖音 ]  ← 一条小胶囊轨道，亮的那段有底色（点哪儿很好认）
+         *   （● 运行中）    ← 带圆点的小胶囊，就是总开关本体
+         * 为什么要有轨道/底色：主人 说「点击的识别范围」得看得出来，纯文字不知道能不能点。
          */
-        segGroup: { display: 'flex', alignItems: 'center', gap: 5, flex: '0 0 auto', marginLeft: 7 },
+        segGroup: { display: 'flex', alignItems: 'center', gap: 4, flex: '0 0 auto', marginLeft: 7 },
+        segTrack: {
+          display: 'flex', alignItems: 'center', gap: 1, padding: 2, borderRadius: 99,
+          background: rgba(C.ink, 0.10), border: `1px solid ${rgba(C.ink, 0.08)}`,
+          boxShadow: `inset 0 1px 2px ${rgba(C.ink, 0.10)}`,
+        },
         segText: {
-          border: 'none', background: 'transparent', color: C.faint,
-          font: 'inherit', fontSize: 10.5, lineHeight: '16px', padding: '0 1px',
-          cursor: 'pointer', whiteSpace: 'nowrap',
+          border: 'none', background: 'transparent', color: C.sub,
+          font: 'inherit', fontSize: 10.5, lineHeight: '15px', padding: '1px 7px',
+          borderRadius: 99, cursor: 'pointer', whiteSpace: 'nowrap',
+          transition: 'background .15s ease, color .15s ease',
         },
         segTextOn: {
-          border: 'none', background: 'transparent', color: C.accent,
-          font: 'inherit', fontSize: 10.5, lineHeight: '16px', padding: '0 1px',
-          cursor: 'pointer', whiteSpace: 'nowrap', fontWeight: 700,
+          border: 'none', background: rgba(C.accent, 0.18), color: C.accent,
+          font: 'inherit', fontSize: 10.5, lineHeight: '15px', padding: '1px 7px',
+          borderRadius: 99, cursor: 'pointer', whiteSpace: 'nowrap', fontWeight: 700,
         },
         segSep: { color: C.faint, fontSize: 10, opacity: 0.5, userSelect: 'none' },
+        powerPill: {
+          display: 'inline-flex', alignItems: 'center', gap: 4,
+          padding: '1px 8px 1px 6px', borderRadius: 99, cursor: 'pointer',
+          font: 'inherit', fontSize: 10.5, lineHeight: '15px', whiteSpace: 'nowrap',
+          border: `1px solid ${rgba(C.accent, 0.5)}`, background: rgba(C.accent, 0.24), color: C.accent,
+          fontWeight: 650,
+        },
+        powerPillOff: {
+          display: 'inline-flex', alignItems: 'center', gap: 4,
+          padding: '1px 8px 1px 6px', borderRadius: 99, cursor: 'pointer',
+          font: 'inherit', fontSize: 10.5, lineHeight: '15px', whiteSpace: 'nowrap',
+          border: `1px solid ${rgba(AMBER, 0.55)}`, background: rgba(AMBER, 0.24), color: AMBER,
+          fontWeight: 650,
+        },
+        powerDot: {
+          width: 5, height: 5, borderRadius: 99, flex: '0 0 auto',
+          background: 'currentColor', boxShadow: '0 0 0 2px rgba(255,255,255,.25)',
+        },
+        // 迷你开关本体：18×10 的轨道 + 6px 圆钮（颜色和位置在渲染时按开关状态给）
+        powerTrack: {
+          position: 'relative', width: 18, height: 10, borderRadius: 99, flex: '0 0 auto',
+          border: '1px solid rgba(255,255,255,.7)', transition: 'background .18s ease',
+        },
+        powerKnob: {
+          position: 'absolute', top: 1, width: 6, height: 6, borderRadius: 99, background: '#fff',
+          boxShadow: '0 1px 2px rgba(0,0,0,.3)', transition: 'left .18s ease',
+        },
         frame: {
           width: '100%', height: 186, objectFit: 'contain', display: 'block',
           borderRadius: 11, border: `1px solid ${C.line}`, background: '#08090C',
@@ -2354,33 +2389,39 @@ window.__ModuleLoader__.load({
               }),
             ),
             h('span', { style: css.title }, '白鲸台'),
-            // 平台 + 总开关是**同一层级**的小字（1.33.3/1.33.4，主人要求）：
-            // 总开关是**全局**的，两个模式都显示、都点得动 —— 关就是关，B站和抖音一起停。
+            // 平台 + 总开关是**同一层级**的两个小开关（1.33.5，主人要求小开关样式）
             h('span', {
               style: css.segGroup,
               onMouseDown: (e) => e.stopPropagation(), // 别触发拖动
             },
+              // [ B站 | 抖音 ]：一条小胶囊轨道，亮的那段有底色，一眼看出点击范围
+              h('span', { style: css.segTrack },
+                h('button', {
+                  style: plat === 'bili' ? css.segTextOn : css.segText,
+                  title: 'B站：原来那套（学习 / 运行 / 监测 / 留言 / 记录）',
+                  onClick: () => switchMode('bili'),
+                }, 'B站'),
+                h('button', {
+                  style: plat === 'douyin' ? css.segTextOn : css.segText,
+                  title: '抖音：无头浏览器看画面 + 写评论（与 B站 互斥，不会同时跑）',
+                  onClick: () => switchMode('douyin'),
+                }, '抖音'),
+              ),
+              // （● 运行中）：总开关本体，是个带圆点的小胶囊；全局有效，两个模式都点得动
               h('button', {
-                style: plat === 'bili' ? css.segTextOn : css.segText,
-                title: 'B站：原来那套（学习 / 运行 / 监测 / 留言 / 记录）',
-                onClick: () => switchMode('bili'),
-              }, 'B站'),
-              h('span', { style: css.segSep }, '|'),
-              h('button', {
-                style: plat === 'douyin' ? css.segTextOn : css.segText,
-                title: '抖音：无头浏览器看画面 + 写评论',
-                onClick: () => switchMode('douyin'),
-              }, '抖音'),
-              h('span', { style: css.segSep }, '·'),
-              h('button', {
-                style: { ...css.segText, color: power ? C.accent : AMBER, fontWeight: power ? 650 : 400 },
+                style: power ? css.powerPill : css.powerPillOff,
                 title: power
                   ? '总开关：开着（点一下 B站 和 抖音 一起停下）'
                   : '总开关：关着（两个模式都不干活，点一下恢复）',
                 onClick: togglePower,
-              }, power ? '运行中' : '已关闭'),
+              },
+                h('span', {
+                  style: { ...css.powerTrack, background: power ? C.accent : rgba(AMBER, 0.72) },
+                }, h('span', { style: { ...css.powerKnob, left: power ? 9 : 1 } })),
+                power ? '运行中' : '已关闭',
+              ),
               plat === 'bili' && pendingNotes > 0
-                ? h('span', { style: { ...css.segText, color: AMBER, cursor: 'default' } }, `· ${pendingNotes} 待回`)
+                ? h('span', { style: { ...css.segText, color: AMBER, cursor: 'default' } }, `${pendingNotes} 待回`)
                 : null,
             ),
           ),
