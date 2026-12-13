@@ -52,6 +52,17 @@
 </tr>
 </table>
 
+### 1.33.0 新增：顶部平台切换
+
+> 这两张是按组件真实渲染树导出的界面预览（用的是演示数据，没有你的任何账号信息）。
+
+<table>
+<tr>
+<td width="50%"><img src="https://raw.githubusercontent.com/bilihave/dsh-whale-panel/main/docs/screenshots/06-bili-mode.png" alt="B站模式：最上面一行平台切换，B站高亮"><br><sub><b>B站模式</b> · 最上面一行「B站 / 抖音」，亮的是 B站；下面还是原来那五页</sub></td>
+<td width="50%"><img src="https://raw.githubusercontent.com/bilihave/dsh-whale-panel/main/docs/screenshots/07-douyin-mode.png" alt="抖音模式：监测 / 评论 / 记录"><br><sub><b>抖音模式</b> · 换成自己的三页（监测 / 评论 / 记录），画面来自无头浏览器</sub></td>
+</tr>
+</table>
+
 > 📖 面向使用者的完整说明（安装、五个页签、五个公式、接口清单、已知边界、B站 接口实测）
 > 见 [`docs/使用手册.md`](docs/使用手册.md)；开发踩坑见 [`docs/dev-notes.md`](docs/dev-notes.md)。
 > 本文件偏工程。

@@ -191,6 +191,48 @@ if (bad.length) {
 }
 console.log(`OK [${scene}] 元素节点 ${nodes} 个，无非法类型`)
 
+// `--html=路径`：把整棵树序列化成静态 HTML，方便用无头浏览器截图核对视觉
+const htmlArg = process.argv.find((a) => a.startsWith('--html='))
+if (htmlArg) {
+  const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+  const cssText = (o) => Object.entries(o || {}).map(([k, v]) => {
+    if (v === null || v === undefined || typeof v === 'function') return ''
+    const key = k.replace(/[A-Z]/g, (m) => '-' + m.toLowerCase())
+    return `${key}:${String(v)};`
+  }).join('')
+  const VOID = new Set(['img', 'input', 'br', 'hr', 'meta', 'link', 'source'])
+  const ser = (n) => {
+    if (n === null || n === undefined || typeof n === 'boolean') return ''
+    if (typeof n === 'string' || typeof n === 'number') return esc(n)
+    if (Array.isArray(n)) return n.map(ser).join('')
+    if (!n.$$el) return ''
+    if (typeof n.type === 'function') return ser(n.type(n.props || {}))
+    const props = n.props || {}
+    let attrs = ''
+    for (const [k, v] of Object.entries(props)) {
+      if (k === 'key' || k === 'children' || typeof v === 'function' || v === null || v === undefined) continue
+      if (k === 'style') { attrs += ` style="${esc(cssText(v))}"`; continue }
+      if (k === 'className') { attrs += ` class="${esc(v)}"`; continue }
+      attrs += ` ${k}="${esc(v)}"`
+    }
+    const t = String(n.type)
+    const inner = [...(n.children || []), ...(props.children !== undefined ? [props.children] : [])].map(ser).join('')
+    if (VOID.has(t)) return `<${t}${attrs}>`
+    return `<${t}${attrs}>${inner}</${t}>`
+  }
+  const out = htmlArg.slice('--html='.length)
+  fs.writeFileSync(out, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<title>白鲸台 UI 预览</title>
+<style>
+  html,body{margin:0;min-height:100%}
+  body{background:#0b1220;display:flex;justify-content:center;padding:20px 0;
+       font-family:system-ui,-apple-system,"Segoe UI","PingFang SC",sans-serif}
+  /* 预览页里把浮窗的 fixed 定位改成静态，方便整张截图 */
+  body > div{position:static !important;max-height:none !important}
+</style></head><body>${ser(tree)}</body></html>`, 'utf8')
+  console.log(`· 已导出静态预览：${out}`)
+}
+
 // `--dump=路径`：把整棵树里的文字导出成 UTF-8 文件（中文走命令行会被 GBK 搞坏，所以用文件核对文案）
 const dumpArg = process.argv.find((a) => a.startsWith('--dump='))
 if (dumpArg) {
