@@ -282,7 +282,7 @@ window.__ModuleLoader__.load({
      * 画面来自宿主拉起的无头 Edge（CDP screencast 帧），进度直接读 video.currentTime，
      * 不是本地再播一遍 —— 所以「它看到的」和「你看到的」是同一份。
      */
-    function DySection({ C, css, call, st }) {
+    function DySection({ C, css, call, st, off }) {
       const [tab, setTab] = useState(() => lsGet(KEYS.dyTab) || 'monitor')
       const [url, setUrl] = useState('')
       const [snap, setSnap] = useState(null)
@@ -313,7 +313,9 @@ window.__ModuleLoader__.load({
       }, [call])
 
       // 面板开着就每 1.2s 取一帧；每 3 拍同步一次标题/进度。浏览器没开就什么都不做（不会偷偷拉起）。
+      // 总开关关着（off）时整段跳过：关就是关，抖音这边也不许再动。
       useEffect(() => {
+        if (off) return undefined
         let stopped = false
         const run = async () => {
           tick.current += 1
@@ -344,6 +346,7 @@ window.__ModuleLoader__.load({
 
       // 二维码挂着的时候轮询登录状态：扫完自动收起
       useEffect(() => {
+        if (off) return undefined
         if (!qr) return undefined
         const id = setInterval(async () => {
           const d = await call('dy.loginState').catch(() => null)
@@ -612,15 +615,24 @@ window.__ModuleLoader__.load({
             },
           }),
           h('span', { style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
-            alive
-              ? `无头浏览器在跑 · ${v ? `${t.toFixed(1)}s` : '无画面'}${v?.paused ? ' · 暂停' : ''}`
-              : '抖音：浏览器没开'),
+            off
+              ? '总开关关着 · 抖音这边也停了'
+              : (alive
+                  ? `无头浏览器在跑 · ${v ? `${t.toFixed(1)}s` : '无画面'}${v?.paused ? ' · 暂停' : ''}`
+                  : '抖音：浏览器没开')),
           h('span', { style: { color: loggedIn ? C.accent : C.faint, flexShrink: 0 } },
             loggedIn ? '已登录' : '未登录'),
         ),
 
         h('div', { key: 'body', style: css.body },
-          tab === 'monitor' ? monitorPage : tab === 'comment' ? commentPage : recordPage),
+          off
+            ? h('div', { style: { display: 'grid', gap: 8, placeItems: 'center', padding: '28px 14px', textAlign: 'center' } },
+                h('div', { style: { ...css.secTitle, fontSize: 13, color: C.sub } }, '总开关已关闭'),
+                h('div', { style: { ...css.faint, lineHeight: 1.7, maxWidth: 330 } },
+                  '关就是关：B站 和 抖音 一起停 —— 不选片、不评论、不开浏览器、不花 token。'),
+                h('button', { style: { ...css.btnOn, marginTop: 4 }, onClick: () => { call('power', { on: true }).catch(() => {}) } }, '点这里恢复'),
+              )
+            : (tab === 'monitor' ? monitorPage : tab === 'comment' ? commentPage : recordPage)),
 
         h('div', { key: 'foot', style: css.foot },
           h('div', { style: css.bar },
@@ -2342,10 +2354,8 @@ window.__ModuleLoader__.load({
               }),
             ),
             h('span', { style: css.title }, '白鲸台'),
-            // 标题栏只放「当前平台」的东西：切到抖音时，B 站那个总开关/在线/待回全都收起来，
-            // 免得看着像「抖音也在被 B 站那套管着」。
-            // 平台 + 总开关是**同一层级**的小字（1.33.3，主人要求）：
-            // 切成抖音后总开关本来就用不上，做成大胶囊反而是累赘；这里统一成一行小字。
+            // 平台 + 总开关是**同一层级**的小字（1.33.3/1.33.4，主人要求）：
+            // 总开关是**全局**的，两个模式都显示、都点得动 —— 关就是关，B站和抖音一起停。
             h('span', {
               style: css.segGroup,
               onMouseDown: (e) => e.stopPropagation(), // 别触发拖动
@@ -2361,17 +2371,14 @@ window.__ModuleLoader__.load({
                 title: '抖音：无头浏览器看画面 + 写评论',
                 onClick: () => switchMode('douyin'),
               }, '抖音'),
-              // 总开关只在 B站 那边出现（抖音那套不吃这个开关，显示出来就是死按键）
-              plat === 'bili'
-                ? h('span', { style: css.segSep }, '·')
-                : null,
-              plat === 'bili'
-                ? h('button', {
-                    style: { ...css.segText, color: power ? C.accent : AMBER, fontWeight: power ? 650 : 400 },
-                    title: power ? '总开关：开着（点一下让 B站 那套彻底停下）' : '总开关：关着（点一下恢复）',
-                    onClick: togglePower,
-                  }, power ? '运行中' : '已关闭')
-                : null,
+              h('span', { style: css.segSep }, '·'),
+              h('button', {
+                style: { ...css.segText, color: power ? C.accent : AMBER, fontWeight: power ? 650 : 400 },
+                title: power
+                  ? '总开关：开着（点一下 B站 和 抖音 一起停下）'
+                  : '总开关：关着（两个模式都不干活，点一下恢复）',
+                onClick: togglePower,
+              }, power ? '运行中' : '已关闭'),
               plat === 'bili' && pendingNotes > 0
                 ? h('span', { style: { ...css.segText, color: AMBER, cursor: 'default' } }, `· ${pendingNotes} 待回`)
                 : null,
@@ -2387,7 +2394,7 @@ window.__ModuleLoader__.load({
         ),
 
         plat === 'douyin'
-          ? h(DySection, { C, css, call, st: s })
+          ? h(DySection, { C, css, call, st: s, off: !power })
           : [
             h('div', { key: 'tabs', style: css.tabs },
               TABS.map(([key, label, d]) => h('button', {

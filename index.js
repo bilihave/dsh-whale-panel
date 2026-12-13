@@ -3122,7 +3122,10 @@ export function apply(ctx) {
         'state', 'save', 'power', 'monitor', 'video.info',
         'login.start', 'login.poll', 'logout', 'master.lookup', 'diag',
       ])
-      if (state.paused && !POWER_FREE.has(action) && !action.startsWith('dy.')) {
+      // 总开关是**全局**的（主人 2026-12-14：「不管哪个模式关就是关」）：
+      // 关着的时候 B站 那套和抖音那套都不干活，连无头浏览器也不许拉起来。
+      // `dy.stop` 单独放行，方便关掉时把残留的浏览器收掉。
+      if (state.paused && !POWER_FREE.has(action) && action !== 'dy.stop') {
         return sendJson(res, 200, {
           ok: false, paused: true,
           error: '总开关已关闭：把浮窗最上面的开关拨开才会继续',
@@ -3137,7 +3140,9 @@ export function apply(ctx) {
           state.runningSince = 0
           state.nextRunAt = 0
           setPhase('已关闭', '总开关关着，什么都不做')
-          log('warn', '总开关：已关闭（自动动作全部停止）')
+          log('warn', '总开关：已关闭（B站 + 抖音 一起停）')
+          // 关就是关：连无头浏览器一起收掉，别让它留在后台继续放视频
+          if (dySession) dySession.shutdown().catch(() => {})
         } else {
           state.nextRunAt = 0 // 立刻允许下一拍开跑
           state.capBlockedDay = ''
@@ -3191,7 +3196,8 @@ export function apply(ctx) {
             state.runningSince = 0
             state.nextRunAt = 0
             setPhase('已关闭', '总开关关着，什么都不做')
-            log('warn', '总开关：已关闭（自动动作全部停止）')
+            log('warn', '总开关：已关闭（B站 + 抖音 一起停）')
+            if (dySession) dySession.shutdown().catch(() => {})
           } else {
             state.nextRunAt = 0
             state.capBlockedDay = ''
