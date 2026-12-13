@@ -315,7 +315,10 @@ export class DouyinCdp {
     if (!this.cdp) return
     try {
       if (on && !this.casting) {
-        await this.cdp.send('Page.startScreencast', { format: 'jpeg', quality: 62, maxWidth: 900, everyNthFrame: 2 })
+        // 面板只有 366px 宽，900px/62 质量对显示是浪费：
+        // 每帧 ~70KB 的 base64 要塞进 React 状态，帧一大整个面板就发滞（1.33.6 实测结论）。
+        // 640px / 55 质量在面板里看不出差别，体积差不多减半。
+        await this.cdp.send('Page.startScreencast', { format: 'jpeg', quality: 55, maxWidth: 640, everyNthFrame: 2 })
         this.casting = true
       } else if (!on && this.casting) {
         await this.cdp.send('Page.stopScreencast')

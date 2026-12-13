@@ -315,7 +315,7 @@ if (htmlArg) {
     const props = n.props || {}
     let attrs = ''
     for (const [k, v] of Object.entries(props)) {
-      if (k === 'key' || k === 'children' || typeof v === 'function' || v === null || v === undefined) continue
+      if (k === 'key' || k === 'children' || k === 'ref' || typeof v === 'function' || v === null || v === undefined) continue
       if (k === 'style') { attrs += ` style="${esc(cssText(v))}"`; continue }
       if (k === 'className') { attrs += ` class="${esc(v)}"`; continue }
       attrs += ` ${k}="${esc(v)}"`

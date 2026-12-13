@@ -317,12 +317,11 @@ window.__ModuleLoader__.load({
      * 画面来自宿主拉起的无头 Edge（CDP screencast 帧），进度直接读 video.currentTime，
      * 不是本地再播一遍 —— 所以「它看到的」和「你看到的」是同一份。
      */
-    function DySection({ C, css, call, st, off }) {
+    function DySection({ C, css, call, st, off, onHold }) {
       const [tab, setTab] = useState(() => lsGet(KEYS.dyTab) || 'monitor')
       const [url, setUrl] = useState('')
       const [snap, setSnap] = useState(null)
       const [frame, setFrame] = useState('')
-      const [thumbs, setThumbs] = useState([])
       const [alive, setAlive] = useState(false)
       const [loggedIn, setLoggedIn] = useState(false)
       const [qr, setQr] = useState('')
@@ -347,15 +346,22 @@ window.__ModuleLoader__.load({
         }
       }, [call])
 
-      // 面板开着就每 1.2s 取一帧；每 3 拍同步一次标题/进度。浏览器没开就什么都不做（不会偷偷拉起）。
+      // 面板开着就取画面；每 4 拍同步一次标题/进度。浏览器没开就什么都不做（不会偷偷拉起）。
       // 总开关关着（off）时整段跳过：关就是关，抖音这边也不许再动。
+      // ⚠️ 1.33.6 起「不跟手」的修法：
+      //   ① 只在**监测页 + 页面可见 + 没在拖动浮窗**时取帧 —— 拖动时每移动一像素都重渲染，
+      //      再叠一张大图就是灾难；
+      //   ② 不再维护 4 张缩略图（那是几百 KB 的 dataURL，每次重渲染都要带着走），
+      //      评论页只需要「最近一帧」，真正的 3 帧由宿主那边保存。
       useEffect(() => {
         if (off) return undefined
         let stopped = false
         const run = async () => {
+          if (document.hidden) return
+          if (onHold && onHold()) return      // 正在拖浮窗：让路
           tick.current += 1
           try {
-            if (tick.current % 3 === 1 || !aliveRef.current) {
+            if (tick.current % 4 === 1 || !aliveRef.current) {
               const s = await call('dy.status')
               if (stopped || !s) return
               aliveRef.current = Boolean(s.alive)
@@ -365,19 +371,18 @@ window.__ModuleLoader__.load({
               if (!s.alive) return
             }
             if (!aliveRef.current) return
+            if (tab !== 'monitor') return   // 停在评论/记录页就别花带宽抓帧
             const f = await call('dy.frame', { since: seq.current })
             if (stopped || !f || !f.ok) return
             if (typeof f.seq === 'number') seq.current = f.seq
-            if (f.fresh && f.dataUrl) {
-              setFrame(f.dataUrl)
-              setThumbs((prev) => [f.dataUrl, ...prev].slice(0, 4))
-            }
+            if (f.fresh && f.dataUrl) setFrame(f.dataUrl)
           } catch {}
         }
         run()
-        const id = setInterval(run, 1200)
+        // 1.5s 一帧足够看清动静；再快只是把面板拖钝
+        const id = setInterval(run, 1500)
         return () => { stopped = true; clearInterval(id) }
-      }, [call])
+      }, [call, tab, off, onHold])
 
       // 二维码挂着的时候轮询登录状态：扫完自动收起
       useEffect(() => {
@@ -552,13 +557,14 @@ window.__ModuleLoader__.load({
           h('div', { style: css.secTitle }, '用画面帧写一条评论'),
           h('div', { style: css.faint },
             '它只看得见画面和标题 —— 不读评论区、不刷评论。带货/招商类会直接跳过。'),
-          thumbs.length
-            ? h('div', { style: { display: 'flex', gap: 4, flexWrap: 'wrap' } },
-                thumbs.map((s, i) => h('img', { key: i, src: s, style: css.thumb, alt: '画面帧' })))
+          frame
+            ? h('img', { src: frame, style: { ...css.thumb, width: '100%', height: 96 }, alt: '当前画面' })
             : h('div', { style: css.empty }, '还没有画面。先去「监测」打开一条作品。'),
+          h('div', { style: css.faint },
+            '按的是宿主刚抓到的那几帧，不是这张预览 —— 这张只是为了让你知道它在看什么。'),
           h('button', {
-            style: { ...css.primary, opacity: thumbs.length ? 1 : 0.5 },
-            disabled: !thumbs.length || busy === 'cmt', onClick: writeComment,
+            style: { ...css.primary, opacity: frame ? 1 : 0.5 },
+            disabled: !frame || busy === 'cmt', onClick: writeComment,
           }, busy === 'cmt' ? '看着画面…' : '用最近 3 帧写评论'),
         ),
         h('div', { style: css.card2 },
@@ -680,7 +686,7 @@ window.__ModuleLoader__.load({
             })),
           h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
             h('span', { style: css.faint },
-              `抖音 · 抓了 ${thumbs.length} 帧 · ${dur ? `${t.toFixed(1)}/${dur.toFixed(1)}s` : '未播放'}`),
+              `抖音 · ${dur ? `${t.toFixed(1)}/${dur.toFixed(1)}s` : '未播放'}`),
             h('span', { style: { flex: 1 } }),
             h('span', { style: css.faint }, alive ? 'CDP 直连' : '待机'),
           ),
@@ -738,6 +744,7 @@ window.__ModuleLoader__.load({
       const seqRef = useRef(0)
       const logBox = useRef(null)
       const drag = useRef(null)
+      const cardRef = useRef(null)
       const timer = useRef(null)
 
       useEffect(() => {
@@ -753,6 +760,10 @@ window.__ModuleLoader__.load({
       const dark = themeMode === 'dark' || (themeMode === 'auto' && sysDark)
       const C = PALETTE[dark ? 'dark' : 'light']
       const css = useMemo(() => buildCss(C), [dark])
+
+      // 稳定的「现在能不能轮询」判定：传给 DySection 当 effect 依赖，必须用 useCallback，
+      // 否则每次渲染都换一个新函数 → effect 反复重建、setInterval 一直重置（比不优化还糟）。
+      const holdPoll = useCallback(() => Boolean(drag.current), [])
 
       const call = useCallback(async (action, extra) => {
         const res = await fetch(API, {
@@ -777,6 +788,7 @@ window.__ModuleLoader__.load({
         if (!open) return undefined
         const id = setInterval(() => {
           if (document.hidden) return
+          if (drag.current) return // 拖动中不刷新：一次 setState 会让卡片弹回旧位置
           call('state').catch(() => {})
         }, 12000)
         return () => clearInterval(id)
@@ -802,12 +814,19 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         if (!open || !monitorOn || tab !== 'monitor' || st?.paused) return
         let stopped = false
+        let lastPhase = ''
         const tick = async () => {
+          if (document.hidden) return
+          if (drag.current) return // 拖浮窗的时候别插队（每秒一次的 setState 会让拖动掉帧）
           try {
             const d = await call('monitor', { since: seqRef.current })
             if (stopped || !d) return
             if (typeof d.seq === 'number') seqRef.current = d.seq
-            if (d.phase) setPhaseInfo(d.phase)
+            // 只在阶段真的变了才 setState：以前每秒都塞一个新对象，整块面板跟着重渲染
+            if (d.phase) {
+              const key = `${d.phase.name || ''}|${d.phase.detail || ''}`
+              if (key !== lastPhase) { lastPhase = key; setPhaseInfo(d.phase) }
+            }
             if (d.events && d.events.length) setLogs((prev) => prev.concat(d.events).slice(-160))
           } catch {}
         }
@@ -1020,15 +1039,24 @@ window.__ModuleLoader__.load({
         }
       }, [ended, autoPlay, liveBvid, call, st?.paused])
 
+      // 拖动：**拖的过程中只动 DOM，不 setState**（1.33.6）。
+      // 以前每移动一个像素就 setPos → 整块面板（含抖音那张图）重渲染，手感就是"拖不动/发黏"。
+      // 现在：mousemove 直接改 style.left/top（浏览器合成层，不掉帧），松手才把最终位置写进 state 存盘。
       useEffect(() => {
         const onMove = (e) => {
-          if (!drag.current) return
-          setPos({
-            x: Math.max(0, Math.min(window.innerWidth - 380, e.clientX - drag.current.dx)),
-            y: Math.max(0, Math.min(window.innerHeight - 70, e.clientY - drag.current.dy)),
-          })
+          const d = drag.current
+          if (!d) return
+          const x = Math.max(0, Math.min(window.innerWidth - 380, e.clientX - d.dx))
+          const y = Math.max(0, Math.min(window.innerHeight - 70, e.clientY - d.dy))
+          d.next = { x, y }
+          const el = d.el
+          if (el) { el.style.left = x + 'px'; el.style.top = y + 'px' }
         }
-        const onUp = () => { drag.current = null }
+        const onUp = () => {
+          const d = drag.current
+          drag.current = null
+          if (d && d.next) setPos(d.next) // 松手才落 state（触发一次重渲染 + 存盘）
+        }
         window.addEventListener('mousemove', onMove)
         window.addEventListener('mouseup', onUp)
         return () => {
@@ -2369,10 +2397,13 @@ window.__ModuleLoader__.load({
 
       const pages = { learn: learnPage, run: runPage, monitor: monitorPage, notes: notesPage, history: historyPage }
 
-      return h('div', { style: { ...css.card, left: pos.x, top: pos.y } },
+      return h('div', { ref: cardRef, style: { ...css.card, left: pos.x, top: pos.y } },
         h('div', {
           style: css.head,
-          onMouseDown: (e) => { drag.current = { dx: e.clientX - pos.x, dy: e.clientY - pos.y } },
+          onMouseDown: (e) => {
+            // 记下卡片 DOM：拖的时候直接改它的 left/top，不走 React 重渲染
+            drag.current = { dx: e.clientX - pos.x, dy: e.clientY - pos.y, el: cardRef.current }
+          },
         },
           h('div', { style: css.brand },
             h('svg', { style: css.logo, viewBox: '0 0 32 32', 'aria-hidden': true },
@@ -2435,7 +2466,7 @@ window.__ModuleLoader__.load({
         ),
 
         plat === 'douyin'
-          ? h(DySection, { C, css, call, st: s, off: !power })
+          ? h(DySection, { C, css, call, st: s, off: !power, onHold: holdPoll })
           : [
             h('div', { key: 'tabs', style: css.tabs },
               TABS.map(([key, label, d]) => h('button', {
