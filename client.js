@@ -202,27 +202,22 @@ window.__ModuleLoader__.load({
           boxShadow: `0 10px 26px ${rgba(C.accent, 0.4)}`, fontWeight: 700,
           backdropFilter: 'blur(10px)',
         },
-        /* ---------------- 平台切换（1.33.0） ----------------
-         * 面板最上面那一行：左 B站 / 右 抖音。点一下整体换一套界面，
-         * 两套的状态、草稿、账号全部分开存，互不覆盖。
+        /* ---------------- 平台切换（1.33.0 / 1.33.3 改成小字） ----------------
+         * 和总开关同一层级：标题栏里一行小字「B站 | 抖音 · 运行中」。
+         * 切成抖音后总开关本来就用不上，做成大胶囊反而是累赘（主人原话）。
          */
-        plat: {
-          display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 5, padding: '6px 8px',
-          borderBottom: `1px solid ${C.line}`, background: C.soft,
+        segGroup: { display: 'flex', alignItems: 'center', gap: 5, flex: '0 0 auto', marginLeft: 7 },
+        segText: {
+          border: 'none', background: 'transparent', color: C.faint,
+          font: 'inherit', fontSize: 10.5, lineHeight: '16px', padding: '0 1px',
+          cursor: 'pointer', whiteSpace: 'nowrap',
         },
-        platBtn: {
-          display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 5,
-          padding: '6px 4px', borderRadius: 9, border: '1px solid transparent',
-          background: 'transparent', color: C.sub, font: 'inherit', fontSize: 12,
-          cursor: 'pointer', transition: 'background .15s ease, color .15s ease',
+        segTextOn: {
+          border: 'none', background: 'transparent', color: C.accent,
+          font: 'inherit', fontSize: 10.5, lineHeight: '16px', padding: '0 1px',
+          cursor: 'pointer', whiteSpace: 'nowrap', fontWeight: 700,
         },
-        platOn: {
-          display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 5,
-          padding: '6px 4px', borderRadius: 9, cursor: 'pointer',
-          border: `1px solid ${rgba(C.accent, 0.45)}`,
-          background: `linear-gradient(180deg, ${rgba(C.accent, 0.22)}, ${rgba(C.accent, 0.06)})`,
-          color: C.accent, font: 'inherit', fontSize: 12, fontWeight: 700,
-        },
+        segSep: { color: C.faint, fontSize: 10, opacity: 0.5, userSelect: 'none' },
         frame: {
           width: '100%', height: 186, objectFit: 'contain', display: 'block',
           borderRadius: 11, border: `1px solid ${C.line}`, background: '#08090C',
@@ -2349,46 +2344,38 @@ window.__ModuleLoader__.load({
             h('span', { style: css.title }, '白鲸台'),
             // 标题栏只放「当前平台」的东西：切到抖音时，B 站那个总开关/在线/待回全都收起来，
             // 免得看着像「抖音也在被 B 站那套管着」。
-            plat === 'bili' ? h('button', {
-              style: {
-                ...css.pill,
-                cursor: 'pointer',
-                fontFamily: 'inherit',
-                display: 'inline-flex', alignItems: 'center', gap: 5,
-                padding: '3px 8px 3px 6px',
-                color: power ? C.accent : AMBER,
-                background: power ? rgba(C.accent, 0.12) : rgba(AMBER, 0.14),
-                borderColor: power ? rgba(C.accent, 0.32) : rgba(AMBER, 0.36),
-              },
-              title: power ? '总开关：开着（点一下让插件彻底停下）' : '总开关：关着（点一下恢复）',
-              onClick: togglePower,
+            // 平台 + 总开关是**同一层级**的小字（1.33.3，主人要求）：
+            // 切成抖音后总开关本来就用不上，做成大胶囊反而是累赘；这里统一成一行小字。
+            h('span', {
+              style: css.segGroup,
               onMouseDown: (e) => e.stopPropagation(), // 别触发拖动
             },
-              // 小滑块
-              h('span', {
-                style: {
-                  width: 22, height: 12, borderRadius: 99, position: 'relative', flex: '0 0 auto',
-                  background: power ? C.accent : rgba(AMBER, 0.55),
-                  transition: 'background .18s ease',
-                },
-              },
-                h('span', {
-                  style: {
-                    position: 'absolute', top: 1.5, left: power ? 11.5 : 1.5,
-                    width: 9, height: 9, borderRadius: 99, background: '#fff',
-                    transition: 'left .18s ease',
-                  },
-                }),
-              ),
-              power ? '运行中' : '已关闭',
-            ) : h('span', { style: { ...css.pill, color: C.accent } }, '抖音'),
-            plat === 'bili'
-              ? h('span', { style: { ...css.pill, color: s.loggedIn ? C.accent : C.sub } },
-                  s.loggedIn ? '在线' : '未登录')
-              : null,
-            plat === 'bili' && pendingNotes > 0
-              ? h('span', { style: { ...css.pill, color: AMBER, background: rgba(AMBER, 0.12), borderColor: rgba(AMBER, 0.28) } }, `${pendingNotes} 条待回`)
-              : null,
+              h('button', {
+                style: plat === 'bili' ? css.segTextOn : css.segText,
+                title: 'B站：原来那套（学习 / 运行 / 监测 / 留言 / 记录）',
+                onClick: () => switchMode('bili'),
+              }, 'B站'),
+              h('span', { style: css.segSep }, '|'),
+              h('button', {
+                style: plat === 'douyin' ? css.segTextOn : css.segText,
+                title: '抖音：无头浏览器看画面 + 写评论',
+                onClick: () => switchMode('douyin'),
+              }, '抖音'),
+              // 总开关只在 B站 那边出现（抖音那套不吃这个开关，显示出来就是死按键）
+              plat === 'bili'
+                ? h('span', { style: css.segSep }, '·')
+                : null,
+              plat === 'bili'
+                ? h('button', {
+                    style: { ...css.segText, color: power ? C.accent : AMBER, fontWeight: power ? 650 : 400 },
+                    title: power ? '总开关：开着（点一下让 B站 那套彻底停下）' : '总开关：关着（点一下恢复）',
+                    onClick: togglePower,
+                  }, power ? '运行中' : '已关闭')
+                : null,
+              plat === 'bili' && pendingNotes > 0
+                ? h('span', { style: { ...css.segText, color: AMBER, cursor: 'default' } }, `· ${pendingNotes} 待回`)
+                : null,
+            ),
           ),
           h('button', {
             style: css.iconBtn, title: `主题：${themeLabel}（点一下切换）`, onClick: cycleTheme,
@@ -2397,20 +2384,6 @@ window.__ModuleLoader__.load({
             style: css.iconBtn, title: '收起',
             onClick: () => { setOpen(false); lsSet(KEYS.open, '0') },
           }, '—'),
-        ),
-
-        // 平台切换：面板最上面一行，左 B站 / 右 抖音。点一下整体换一套界面。
-        h('div', { style: css.plat },
-          h('button', {
-            style: plat === 'bili' ? css.platOn : css.platBtn,
-            title: 'B站：原来那套（学习 / 运行 / 监测 / 留言 / 记录）',
-            onClick: () => switchMode('bili'),
-          }, 'B站'),
-          h('button', {
-            style: plat === 'douyin' ? css.platOn : css.platBtn,
-            title: '抖音：无头浏览器看画面 + 写评论',
-            onClick: () => switchMode('douyin'),
-          }, '抖音'),
         ),
 
         plat === 'douyin'

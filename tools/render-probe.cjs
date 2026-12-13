@@ -102,6 +102,14 @@ let boolStateCount = 0
 // 所以要靠「收起时 Panel 的 hook 数」和「展开时 Panel 的 hook 数」必须相等来兜。
 let hookOwner = ''
 let hookCalls = 0
+// 每次「完整渲染一遍」之前都要重置这些计数器：否则第二次渲染拿到的 bool/null 状态
+// 已经被上一趟消耗掉了（--html 导出会再渲染一遍，就会画成收起状态的「鲸」小图标）。
+const resetRenderState = () => {
+  boolStateCount = 0
+  nullCount = 0
+  hookCalls = 0
+  hookOwner = ''
+}
 class ProbeComponent {
   constructor(props) {
     this.props = props || {}
@@ -260,9 +268,7 @@ if (forceOpen) {
   }
   const measure = (open) => {
     forceOpen = open
-    hookCalls = 0
-    boolStateCount = 0
-    nullCount = 0
+    resetRenderState()
     walkExec(runComp(Comp, {}))
     return hookCalls
   }
@@ -312,6 +318,9 @@ if (htmlArg) {
     return `<${t}${attrs}>${inner}</${t}>`
   }
   const out = htmlArg.slice('--html='.length)
+  // 再渲染一遍之前重置计数器，否则会画出「收起」状态（只剩一个鲸）
+  forceOpen = true
+  resetRenderState()
   fs.writeFileSync(out, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <title>白鲸台 UI 预览</title>
 <style>
