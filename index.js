@@ -3761,6 +3761,11 @@ export function apply(ctx) {
             const input = String(body.input || body.url || '').trim()
             if (!input) return sendJson(res, 200, { ok: false, error: '给一个作品链接或分享文案' })
             const r = await dy.open(input)
+            // 打不开（404 / 人机验证 / 不是作品页）就别记成「打开成功」
+            if (r.error) {
+              log('warn', `抖音打不开：${r.error}`)
+              return sendJson(res, 200, { ok: false, error: r.error, snap: r.snap, url: r.url, awemeId: r.awemeId })
+            }
             state.platform = 'douyin'
             state.dy = {
               awemeId: r.awemeId || '', url: r.url || '',

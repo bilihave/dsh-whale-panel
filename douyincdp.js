@@ -151,6 +151,8 @@ const JS_SNAPSHOT = `(() => {
     } : null,
     loginModal: /扫码登录|验证码登录|密码登录/.test(body),
     captcha: /请完成下列验证|验证码中间页/.test(body + title),
+    // 抖音 404 页：「这个不活了」+ 一只躺着的鲸；没有播放器且页面很短
+    is404: !v && (/这个不活了/.test(body) || (/404/.test(body) && body.length < 2000)),
     bodyLen: body.length,
     text: body.replace(/\\s+/g, ' ').slice(0, 500),
   }
@@ -339,17 +341,32 @@ export class DouyinCdp {
     }
     this.lastUrl = url
     await this.cdp.send('Page.navigate', { url })
-    // 等 video 缓冲
+    // 有播放器才算「真的打开了」：抖音把不存在的作品直接重定向到「精选」页，
+    // `<video>` 元素还在但 0×0、readyState 0，光看元素存在会误判成功。
+    const usable = (s) => Boolean(s && s.video && s.video.rs > 0 && s.video.w > 0)
     const until = Date.now() + 25000
     let snap = null
     while (Date.now() < until) {
       await sleep(600)
       snap = await this.cdp.eval(JS_SNAPSHOT)
-      if (snap && snap.video && snap.video.rs >= 2) break
-      if (snap && snap.captcha) break
+      if (usable(snap)) break
+      if (snap && (snap.captcha || snap.is404)) break
+    }
+    const finalSnap = await this.snapshot()
+    if (!usable(finalSnap)) {
+      if (finalSnap && finalSnap.is404) {
+        return { awemeId, url, snap: finalSnap, error: '这条作品打不开（抖音返回 404）：可能被删了，或者链接不对' }
+      }
+      if (finalSnap && finalSnap.captcha) {
+        return { awemeId, url, snap: finalSnap, error: '被抖音的人机验证拦住了，换一条作品再试' }
+      }
+      return {
+        awemeId, url, snap: finalSnap,
+        error: '没打开播放器：抖音把它重定向到了别的页面（作品可能不存在 / 已设为私密），换个链接试试',
+      }
     }
     try { await this.cdp.eval(`(() => { const v = document.querySelector('video'); if (v && v.paused) { v.muted = false; v.play().catch(()=>{}) } return true })()`) } catch {}
-    return { awemeId, url, snap: await this.snapshot() }
+    return { awemeId, url, snap: finalSnap, error: '' }
   }
 
   async snapshot() {
@@ -401,7 +418,25 @@ export class DouyinCdp {
 
   async loginQr() {
     await this.ensure()
-    if (!this.lastUrl) await this.cdp.send('Page.navigate', { url: 'https://www.douyin.com/video/' })
+    // 已经登录了就不折腾：直接告诉界面「你登着呢」
+    const ls = await this.loginState()
+    if (ls.loggedIn) return { ok: false, alreadyLoggedIn: true, error: '抖音已经登录了（要换号先点「重新扫码」里的退登）' }
+    // ⚠️ 别乱导航：1.33.1 之前这里在「还没打开过作品」时会跳到 `https://www.douyin.com/video/`
+    //    —— 那个地址本来就是抖音的 404 页（「这个不活了」），主人一扫码就看见一片 404。
+    //    现在：没有作品页就明确说清楚，让用户先打开一条。
+    const before = await this.snapshot()
+    // 判定标准跟 open() 一致：元素在不算数，得有真播放器（rs>0 且 w>0）
+    const onVideoPage = Boolean(before && before.video && before.video.rs > 0 && before.video.w > 0)
+    if (!onVideoPage) {
+      if (before && before.captcha) {
+        return { ok: false, captcha: true, error: '当前页面被人机验证拦住了，先打开一条作品再扫码' }
+      }
+      return {
+        ok: false,
+        needVideo: true,
+        error: '先在上面粘一条抖音作品链接、点「打开」，登录框要在作品页里才会弹出来',
+      }
+    }
 
     const tryOnce = async () => {
       const qr = await this.cdp.eval(JS_QR)

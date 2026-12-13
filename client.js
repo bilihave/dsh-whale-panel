@@ -480,14 +480,35 @@ window.__ModuleLoader__.load({
             alive
               ? h('button', { style: css.btn, onClick: stopAll, disabled: busy === 'stop' }, '关掉浏览器')
               : null,
-            h('button', { style: loggedIn ? css.btn : css.btnOn, onClick: doLogin, disabled: busy === 'login' },
-              busy === 'login' ? '取二维码…' : (loggedIn ? '重新扫码' : '扫码登录')),
+            // 还没有作品页就别让点「扫码登录」——登录框只会在作品页里弹出来（1.33.2）
+            !v
+              ? h('button', {
+                  style: { ...css.btn, opacity: 0.55, cursor: 'not-allowed' },
+                  title: '先打开一条作品：登录框要在作品页里才会弹出来',
+                  onClick: () => setNote('先在上面粘一条作品链接点「打开」，再来扫码'),
+                }, '先打开作品')
+              : loggedIn
+                ? h('button', {
+                    style: css.btn,
+                    onClick: async () => {
+                      await call('dy.logout').catch(() => {})
+                      setLoggedIn(false)
+                      setQr('')
+                      setNote('已退出抖音登录')
+                    },
+                  }, '退登')
+                : h('button', { style: css.btnOn, onClick: doLogin, disabled: busy === 'login' },
+                    busy === 'login' ? '取二维码…' : '扫码登录'),
           ),
           qr
             ? h('div', { style: { ...css.qr, background: '#fff', borderRadius: 12 } },
                 h('img', { src: qr, style: css.qrImg, alt: '抖音登录二维码' }),
                 h('div', { style: { ...css.faint, color: '#475569' } }, '抖音 App → 右上角扫一扫 → 确认登录。扫完这里会自动收起。'),
               )
+            : null,
+          snap?.is404 && !v
+            ? h('div', { style: { ...css.faint, color: AMBER } },
+                '当前页面是抖音的 404（这个不活了）：粘一条正常的作品链接重新打开就行。')
             : null,
           note ? h('div', { style: css.meta }, note) : null,
         ),
