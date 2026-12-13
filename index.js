@@ -103,6 +103,16 @@ const DEFAULT_STATE = {
   scopeSkipped: [],
   /** 周报动态草稿（B 档）：只留最近 3 条，跟评论草稿同一口径 */
   dynamicDrafts: [],
+  /* ---------------- 抖音（1.33.0） ----------------
+   * 两套东西完全分开：B 站的字段一律不动，抖音只碰下面这几个。
+   * state.platform 就是面板最上面那个平台开关：'bilibili' | 'douyin'。
+   */
+  /** 抖音上次打开的作品 */
+  dy: {},
+  /** 抖音评论草稿：只留最近 3 条，且不进 B 站草稿区 */
+  dyDrafts: [],
+  /** 抖音看过的作品台账（最多 20 条） */
+  dyHistory: [],
   /** 动态发布总开关：默认关，必须显式打开 + 每次确认才发（公开内容，风险比评论高） */
   dynamicPublishOn: false,
   /** 上次导出周报素材的目录与摘要 */
@@ -2085,6 +2095,35 @@ const COMMENT_SYSTEM = [
 ].join('\n')
 
 /**
+ * 抖音评论的系统提示（1.33.0）。
+ * 和 B 站那套的区别：这里**看不到评论区**，只有几张画面帧 + 标题/作者，
+ * 所以要求换成「说出画面里具体的东西」，并且明确允许 AD_SKIP。
+ */
+const CLIP_SYSTEM = [
+  '你在替一个普通用户给一条短视频写评论。你只能看到几张关键画面，看不到评论区。',
+  '只输出评论正文：不要解释、不要引号、不要 @、不要链接、不要话题标签。',
+  '',
+  '【必须落在画面上】',
+  '· 评论里至少要有一样画面里**真的出现了**的东西：人物在做什么、一个道具、一句字幕、一个动作、一件衣服、一个场景。',
+  '· 说不出具体的东西，就说明你没看清 —— 那就只写一句最短的大白话，别硬编。',
+  '',
+  '【真人长什么样】',
+  '· 8–30 个汉字，一到两句。宁可短，别凑字。',
+  '· 口语可以：啊、吧、属实、这波、绷不住、笑死、离谱。最多两个，堆多了假。',
+  '· 允许句子不完整：「这妆造…」「最后那个转身绝了」。',
+  '',
+  '【绝对不要】',
+  '· 套话开头：不得不说 / 说实话 / 总而言之 / 在我看来。',
+  '· 总结升华：值得深思 / 不仅是…更是… / 让人感慨。',
+  '· 作文词：不仅、更是、体现、传达、内涵、维度、赋能。',
+  '· 复述标题、复述作者名。',
+  '',
+  '🔴 广告/带货红线：如果画面或标题明显是**卖东西、推广、招商加盟、导流加群、直播间喊关注**，',
+  '就直接只输出 AD_SKIP 四个字符，不要写任何评论。',
+  '🔴 同样不评价政治、政府政策、前沿科学结论；不出现任何账号 ID、昵称、手机号、路径、token。',
+].join('\n')
+
+/**
  * 拉评论供拟评论参考。
  * wide=true 时同时拉「按热度」和「按时间」两页再合并去重 ——
  * 只看热门会只看到高赞老评论，看不到「现在大家在聊什么」，
@@ -2884,6 +2923,119 @@ async function exportWeeklyFiles(plan) {
   return dir
 }
 
+/* ---------------- 抖音：画面帧 → 一条评论草稿 ----------------
+ * 两条入口共用（clip.comment 手选截图；dy.comment 用无头浏览器刚抓的帧）。
+ * 不碰抖音接口：不登录、不读评论区、不发评论，只产出草稿。
+ */
+
+/** 浏览器给的是 dataURL，落成临时文件才能走同一条读图链路 */
+async function writeDataUrls(dataUrls, prefix = 'clip') {
+  const out = []
+  const list = (Array.isArray(dataUrls) ? dataUrls : []).map((x) => String(x || '')).filter(Boolean)
+  if (!list.length) return out
+  const tmpDir = path.join(os.tmpdir(), 'whale-clip')
+  await fs.mkdir(tmpDir, { recursive: true })
+  for (let i = 0; i < list.length; i += 1) {
+    const m = /^data:image\/(png|jpeg|jpg);base64,(.+)$/.exec(list[i])
+    if (!m) continue
+    const ext = m[1] === 'png' ? 'png' : 'jpg'
+    const file = path.join(tmpDir, `${prefix}-${Date.now()}-${i}.${ext}`)
+    await fs.writeFile(file, Buffer.from(m[2], 'base64'))
+    out.push(file)
+  }
+  return out
+}
+
+/** 抖音「看过什么」的台账：只留最近 20 条，同一个作品不重复记 */
+function recordDy(state, snap, url) {
+  if (!snap || !snap.title) return
+  const key = String(snap.url || url || '')
+  const list = (state.dyHistory || []).filter((x) => x && x.url !== key)
+  list.unshift({
+    url: key,
+    title: String(snap.title || '').slice(0, 80),
+    author: String(snap.author || '').slice(0, 30),
+    duration: Number(snap.video?.d || 0),
+    at: new Date().toISOString(),
+  })
+  state.dyHistory = list.slice(0, 20)
+}
+
+async function runClipComment({ state, llm, attachments, route, platform, title, hint, paths }) {
+  const clip = await import(new URL('./clipcomment.js', import.meta.url).href)
+  const list = (Array.isArray(paths) ? paths : []).map((x) => String(x || '').trim()).filter(Boolean).slice(0, 5)
+  const ttl = String(title || '').trim().slice(0, 120)
+  const hn = String(hint || '').trim().slice(0, 200)
+  if (!list.length) return { ok: false, error: '至少要给一张画面' }
+  if (!attachments?.saveImage) return { ok: false, error: '宿主没有 attachments 服务，存不了图' }
+  if (!llm || !route?.provider) return { ok: false, error: '模型不可用' }
+
+  // 先过广告闸：标题里就带货味的话，连模型都不调
+  const preAd = clip.detectAd({ title: ttl, vision: hn })
+  if (preAd.blocked) {
+    log('info', `素材像广告（${preAd.field}：${preAd.hit}），不出评论`)
+    return { ok: false, skipped: true, reason: `像广告（${preAd.field}：${preAd.hit}），不参与` }
+  }
+
+  const refs = []
+  for (const p of list) {
+    try { await fs.stat(p) } catch { return { ok: false, error: '找不到图片：' + p } }
+    const ext = path.extname(p).toLowerCase()
+    const mediaType = ext === '.png' ? 'image/png' : (ext === '.jpg' || ext === '.jpeg') ? 'image/jpeg' : ''
+    if (!mediaType) return { ok: false, error: '只支持 png/jpg：' + p }
+    const buf = await fs.readFile(p)
+    refs.push(await attachments.saveImage({ data: buf, mediaType, name: path.basename(p) }))
+  }
+
+  const messages = clip.buildClipMessages({ title: ttl, hint: hn, images: [] })
+  messages[0].content = messages[0].content.filter((c) => c.type === 'text')
+  for (const ref of refs) messages[0].content.push({ type: 'image', attachment: ref })
+
+  const parts = []
+  for await (const chunk of meteredStream(llm, {
+    provider: route.provider,
+    model: route.model,
+    system: CLIP_SYSTEM,
+    messages,
+    maxTokens: 300,
+    temperature: 0.9,
+  })) {
+    if (chunk?.type === 'text-delta') parts.push(chunk.text)
+    if (chunk?.type === 'finish' && (chunk.reason?.kind === 'error' || chunk.reason?.kind === 'aborted')) {
+      throw new Error(chunk.reason?.failure?.message || '模型调用失败')
+    }
+  }
+
+  const out = clip.postProcess(parts.join(''))
+  if (out.skipped) {
+    log('info', '模型判定像广告，不出评论')
+    return { ok: false, skipped: true, reason: '模型判定像广告/带货，不参与' }
+  }
+  if (!out.text) return { ok: false, error: '模型没给出可用的评论' }
+
+  const leaks = scrubPrivate(out.text)
+  if (leaks.hit) return { ok: false, error: `草稿含疑似隐私（${leaks.hit}），已拦下` }
+
+  const plat = platform === 'bilibili' ? 'bilibili' : 'douyin'
+  const draft = {
+    id: makeDraftId(), at: new Date().toISOString(), status: 'ready',
+    platform: plat, bvid: 'clip', aid: 0,
+    title: ttl || '（无标题画面）', author: '',
+    text: out.text, source: 'model', seenComments: 0,
+    material: plat === 'douyin' ? '画面帧' : '截图',
+    matchScore: null, matchHits: [], images: list.length,
+  }
+  // 两套草稿分开放，互不影响：抖音草稿不进 B 站草稿区
+  if (plat === 'douyin') {
+    state.dyDrafts = [draft, ...(state.dyDrafts || [])].slice(0, DRAFT_KEEP)
+  } else {
+    state.drafts = [draft, ...(state.drafts || [])]
+    pruneDrafts(state)
+  }
+  log('ok', `${plat === 'douyin' ? '抖音' : '截图'}：写好一条评论草稿「${out.text.slice(0, 16)}…」（${list.length} 张画面）`)
+  return { ok: true, text: out.text, draft, images: list.length }
+}
+
 /* ---------------- 留言区 ---------------- */
 
 let noteSeq = 0
@@ -2941,6 +3093,20 @@ export function apply(ctx) {
     }
   }
 
+  /* 抖音：一个进程里只留一个 CDP 会话。
+   * profile 挂在插件 state 目录下 → 扫码一次，之后一直有效；
+   * 端口固定 9344（探针工具用 9333，互不打架）。 */
+  let dySession = null
+  const ensureDy = async () => {
+    if (dySession) return dySession
+    const { DouyinCdp } = await import(new URL('./douyincdp.js', import.meta.url).href)
+    dySession = new DouyinCdp({
+      profile: path.join(stateDir(), 'dy-profile'),
+      port: Number(process.env.WHALE_DY_PORT) || 9344,
+    })
+    return dySession
+  }
+
   const handler = async (req, res) => {
     try {
       if (req.method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' })
@@ -2956,7 +3122,7 @@ export function apply(ctx) {
         'state', 'save', 'power', 'monitor', 'video.info',
         'login.start', 'login.poll', 'logout', 'master.lookup', 'diag',
       ])
-      if (state.paused && !POWER_FREE.has(action)) {
+      if (state.paused && !POWER_FREE.has(action) && !action.startsWith('dy.')) {
         return sendJson(res, 200, {
           ok: false, paused: true,
           error: '总开关已关闭：把浮窗最上面的开关拨开才会继续',
@@ -3565,6 +3731,125 @@ export function apply(ctx) {
         }
       }
 
+      if (action === 'clip.comment') {
+        // 手选截图 → 一条评论草稿。给那种「接口读不到、只能喂画面」的场合用。
+        try {
+          let paths = (Array.isArray(body.images) ? body.images : []).map((x) => String(x || '').trim()).filter(Boolean)
+          const dataUrls = (Array.isArray(body.dataUrls) ? body.dataUrls : []).map((x) => String(x || '')).filter(Boolean)
+          if (dataUrls.length) paths = paths.concat(await writeDataUrls(dataUrls, 'clip'))
+          const out = await runClipComment({
+            state, llm, attachments, route: currentRoute(),
+            platform: String(body.platform || 'douyin'),
+            title: body.title, hint: body.hint, paths,
+          })
+          return sendJson(res, 200, out)
+        } catch (error) {
+          log('err', `截图写评论失败：${error?.message || error}`)
+          return sendJson(res, 200, { ok: false, error: String(error?.message || error) })
+        }
+      }
+
+      /* ---------------- 抖音（CDP 驱动无头浏览器） ----------------
+       * 只读：看画面、读进度、扫一次码拿登录态。
+       * 这一组不受总开关管 —— 总开关管的是 B 站那套自动连播，抖音这里全是手点的。
+       */
+      if (action.startsWith('dy.')) {
+        const sub = action.slice(3)
+        try {
+          const dy = await ensureDy()
+          if (sub === 'open') {
+            const input = String(body.input || body.url || '').trim()
+            if (!input) return sendJson(res, 200, { ok: false, error: '给一个作品链接或分享文案' })
+            const r = await dy.open(input)
+            state.platform = 'douyin'
+            state.dy = {
+              awemeId: r.awemeId || '', url: r.url || '',
+              title: r.snap?.title || '', author: r.snap?.author || '', at: Date.now(),
+            }
+            recordDy(state, r.snap, r.url)
+            await saveState(state)
+            log('ok', `抖音打开：${(r.snap?.title || '').slice(0, 24)}`)
+            return sendJson(res, 200, {
+              ok: true, snap: r.snap, url: r.url, awemeId: r.awemeId, state: publicView(state),
+            })
+          }
+          if (sub === 'status') {
+            const snap = dy.alive ? await dy.snapshot() : null
+            const ls = dy.alive ? await dy.loginState() : { loggedIn: false }
+            return sendJson(res, 200, {
+              ok: true, alive: dy.alive, version: dy.version, loggedIn: Boolean(ls.loggedIn),
+              cast: dy.casting, frames: dy.frames.length, snap,
+            })
+          }
+          if (sub === 'frame') {
+            const f = await dy.frame(Number(body.since) || 0)
+            return sendJson(res, 200, f)
+          }
+          if (sub === 'play') {
+            const snap = await dy.play(body.on !== false)
+            return sendJson(res, 200, { ok: true, snap })
+          }
+          if (sub === 'seek') {
+            const snap = await dy.seek(Number(body.sec) || 0)
+            return sendJson(res, 200, { ok: true, snap })
+          }
+          if (sub === 'login') {
+            return sendJson(res, 200, await dy.loginQr())
+          }
+          if (sub === 'loginState') {
+            return sendJson(res, 200, await dy.loginState())
+          }
+          if (sub === 'logout') {
+            try { await dy.cdp.send('Network.clearBrowserCookies') } catch {}
+            try { await dy.cdp.send('Page.reload') } catch {}
+            return sendJson(res, 200, { ok: true })
+          }
+          if (sub === 'cast') {
+            await dy.cast(body.on !== false)
+            return sendJson(res, 200, { ok: true, cast: dy.casting })
+          }
+          if (sub === 'stop') {
+            await dy.shutdown()
+            return sendJson(res, 200, { ok: true, stopped: true })
+          }
+          if (sub === 'comment') {
+            // 用刚抓到的画面帧写评论，不需要用户再截图
+            const raw = await dy.recentFrames(Math.max(1, Math.min(5, Number(body.frames) || 3)))
+            if (!raw.length) return sendJson(res, 200, { ok: false, error: '还没抓到画面：先让它播一下' })
+            const snap = await dy.snapshot()
+            const paths = await writeDataUrls(raw.map((b) => 'data:image/jpeg;base64,' + b), 'dy')
+            const out = await runClipComment({
+              state, llm, attachments, route: currentRoute(),
+              platform: 'douyin',
+              title: String(body.title || snap?.title || '').slice(0, 120),
+              hint: [snap?.author ? `作者：${snap.author}` : '', String(body.hint || '')].filter(Boolean).join(' '),
+              paths,
+            })
+            if (out.ok) {
+              if (!out.draft.title || out.draft.title === '（无标题画面）') out.draft.title = snap?.title || ''
+              out.draft.author = snap?.author || ''
+              await saveState(state)
+            }
+            return sendJson(res, 200, out)
+          }
+          if (sub === 'drop') {
+            const id = String(body.id || '')
+            state.dyDrafts = (state.dyDrafts || []).filter((d) => d.id !== id)
+            await saveState(state)
+            return sendJson(res, 200, { ok: true, state: publicView(state) })
+          }
+          if (sub === 'history.clear') {
+            state.dyHistory = []
+            await saveState(state)
+            return sendJson(res, 200, { ok: true, state: publicView(state) })
+          }
+          return sendJson(res, 200, { ok: false, error: '未知的抖音动作：' + sub })
+        } catch (error) {
+          log('err', `抖音动作失败（${sub}）：${error?.message || error}`)
+          return sendJson(res, 200, { ok: false, error: String(error?.message || error) })
+        }
+      }
+
       if (action === 'video.info') {
         const bvid = String(body.bvid || '').trim()
         if (!/^BV[0-9A-Za-z]{10}$/.test(bvid)) return sendJson(res, 400, { error: 'bad bvid' })
@@ -3951,6 +4236,12 @@ export function apply(ctx) {
   }
 
   ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: API_PATH, handler }))
+
+  // 插件卸载 / DSH 退出时把无头浏览器一起收掉，别留孤儿进程
+  ctx.effect(() => () => {
+    if (dySession) dySession.shutdown().catch(() => {})
+    dySession = null
+  })
 
   // 连播巡航：一趟跑完只隔 cruiseGapSec 秒就自己开下一趟，不再整小时空等
   ctx.effect(() => {

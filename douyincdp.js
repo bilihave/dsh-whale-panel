@@ -1,0 +1,490 @@
+/**
+ * 抖音 CDP 会话（宿主侧）
+ *
+ * 为什么走浏览器：抖音的业务接口全部要求 `a_bogus` + `uifid` 设备指纹，
+ * 拿不到、也不该去伪造。真实 Edge 会自己算签名，我们只是「看它的画面、读它的播放进度」。
+ *
+ * 能力：
+ *   - ensure()      启动/复用一个带调试端口的无头 Edge（独立 profile，登录态持久化）
+ *   - open(url)     打开某个作品页，等首帧缓冲
+ *   - snapshot()    读标题/作者/时长/当前进度/播放状态
+ *   - frame(since)  取最新画面（Page.startScreencast 的帧，前端 <img> 直接显示）
+ *   - loginQr()     在页面里点开登录框，把二维码的 dataURL 抠出来给前端显示
+ *   - loginState()  看 cookie 里有没有 sessionid
+ *
+ * 一切只读：不刷评论、不点赞、不住页，不模拟鼠标点击以外的任何写操作。
+ */
+import { spawn } from 'node:child_process'
+import fs from 'node:fs/promises'
+import http from 'node:http'
+import path from 'node:path'
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+const EDGE_CANDIDATES = [
+  process.env.WHALE_EDGE,
+  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+  'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+  path.join(process.env.LOCALAPPDATA || '', 'Microsoft\\Edge\\Application\\msedge.exe'),
+  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+  'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+].filter(Boolean)
+
+export const FRAME_KEEP = 8
+
+function httpJson(port, method, p) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path: p, method }, (res) => {
+      let b = ''
+      res.on('data', (c) => (b += c))
+      res.on('end', () => {
+        try { resolve(JSON.parse(b)) } catch { resolve(null) }
+      })
+    })
+    req.on('error', reject)
+    req.setTimeout(4000, () => req.destroy(new Error('timeout')))
+    req.end()
+  })
+}
+
+async function portAlive(port) {
+  try {
+    const v = await httpJson(port, 'GET', '/json/version')
+    return v && v.webSocketDebuggerUrl ? v : null
+  } catch { return null }
+}
+
+/** 极简 CDP 客户端（全局 WebSocket） */
+class Cdp {
+  constructor(ws) {
+    this.ws = ws
+    this.seq = 0
+    this.pending = new Map()
+    this.handlers = new Map()
+    ws.addEventListener('message', (ev) => {
+      let msg
+      try { msg = JSON.parse(typeof ev.data === 'string' ? ev.data : String(ev.data)) } catch { return }
+      if (msg.id && this.pending.has(msg.id)) {
+        const { resolve, reject } = this.pending.get(msg.id)
+        this.pending.delete(msg.id)
+        if (msg.error) reject(new Error(msg.error.message || 'cdp error'))
+        else resolve(msg.result)
+        return
+      }
+      if (msg.method) {
+        const hs = this.handlers.get(msg.method)
+        if (hs) for (const h of hs) { try { h(msg.params) } catch {} }
+      }
+    })
+    ws.addEventListener('close', () => {
+      for (const { reject } of this.pending.values()) reject(new Error('cdp closed'))
+      this.pending.clear()
+    })
+  }
+
+  static async connect(url) {
+    if (typeof WebSocket !== 'function') throw new Error('Node 没有全局 WebSocket，无法连 CDP')
+    const ws = new WebSocket(url)
+    await new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('ws open timeout')), 10000)
+      ws.addEventListener('open', () => { clearTimeout(t); resolve() }, { once: true })
+      ws.addEventListener('error', () => { clearTimeout(t); reject(new Error('ws error')) }, { once: true })
+    })
+    return new Cdp(ws)
+  }
+
+  on(method, fn) {
+    if (!this.handlers.has(method)) this.handlers.set(method, [])
+    this.handlers.get(method).push(fn)
+  }
+
+  send(method, params, timeoutMs = 30000) {
+    const id = ++this.seq
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject })
+      try { this.ws.send(JSON.stringify({ id, method, params: params || {} })) } catch (e) { reject(e); return }
+      setTimeout(() => {
+        if (this.pending.has(id)) { this.pending.delete(id); reject(new Error('cdp timeout: ' + method)) }
+      }, timeoutMs)
+    })
+  }
+
+  async eval(expression, timeoutMs = 20000) {
+    const r = await this.send('Runtime.evaluate', {
+      expression, returnByValue: true, awaitPromise: true, userGesture: true,
+    }, timeoutMs)
+    if (r.exceptionDetails) return { __error: r.exceptionDetails.text || 'eval error' }
+    return r.result ? r.result.value : undefined
+  }
+
+  close() { try { this.ws.close() } catch {} }
+}
+
+const JS_SNAPSHOT = `(() => {
+  const v = document.querySelector('video')
+  const body = (document.body && document.body.innerText) || ''
+  // 作者名：取「旁边有粉丝/获赞」的那个用户链接，避开导航里那个「我的」
+  const NAV = new Set(['我的', '首页', '朋友', '关注', '推荐', '精选', '直播', '放映厅', '短剧', '小游戏', '搜索'])
+  let author = ''
+  for (const a of document.querySelectorAll('a[href*="/user/"]')) {
+    const n = (a.innerText || '').trim()
+    if (!n || n.length > 30 || NAV.has(n)) continue
+    let p = a.parentElement
+    let near = ''
+    for (let i = 0; i < 3 && p; i++, p = p.parentElement) near += (p.innerText || '')
+    if (/粉丝|获赞/.test(near)) { author = n; break }
+  }
+  let title = (document.title || '').replace(/\\s*-\\s*抖音$/, '').trim()
+  const likeEl = document.querySelector('[data-e2e="video-player-digg"], [data-e2e="like-count"]')
+  return {
+    url: location.href,
+    title,
+    author,
+    like: likeEl ? (likeEl.innerText || '').trim().slice(0, 12) : '',
+    video: v ? {
+      t: Number((v.currentTime || 0).toFixed(2)),
+      d: Number.isFinite(v.duration) ? Number(v.duration.toFixed(1)) : 0,
+      paused: !!v.paused,
+      rs: v.readyState,
+      w: v.videoWidth,
+      h: v.videoHeight,
+    } : null,
+    loginModal: /扫码登录|验证码登录|密码登录/.test(body),
+    captcha: /请完成下列验证|验证码中间页/.test(body + title),
+    bodyLen: body.length,
+    text: body.replace(/\\s+/g, ' ').slice(0, 500),
+  }
+})()`
+
+/* 用真实鼠标事件点（el.click() 打不开抖音的登录框：它挂了 isTrusted 的事件） */
+const JS_LOGIN_BTN_PT = `(() => {
+  const els = [...document.querySelectorAll('*')].filter(el => {
+    if ((el.innerText || '').trim() !== '登录') return false
+    const r = el.getBoundingClientRect()
+    return r.width > 0 && r.height > 0 && r.top < 140 && r.left > window.innerWidth * 0.55
+  })
+  els.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left)
+  const el = els[0]
+  if (!el) return null
+  const r = el.getBoundingClientRect()
+  return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }
+})()`
+
+const JS_COMMENT_BOX_PT = `(() => {
+  const el = [...document.querySelectorAll('*')].find(e =>
+    (e.innerText || '').trim().includes('请先登录后发表评论') && e.getBoundingClientRect().width > 0)
+  if (!el) return null
+  const r = el.getBoundingClientRect()
+  return { x: Math.round(r.x + Math.min(60, r.width / 2)), y: Math.round(r.y + r.height / 2) }
+})()`
+
+
+const JS_QR = `(() => {
+  const near = (el) => {
+    let p = el
+    for (let i = 0; i < 4 && p; i++, p = p.parentElement) {
+      const t = p.innerText || ''
+      if (t.includes('扫码登录') || t.includes('扫一扫')) return true
+    }
+    return false
+  }
+  const cands = []
+  for (const el of document.querySelectorAll('img, canvas')) {
+    const r = el.getBoundingClientRect()
+    if (r.width < 120 || r.width > 460) continue
+    if (Math.abs(r.width - r.height) > 20) continue
+    if (r.top < 0 || r.left < 0) continue
+    let score = 0
+    if (near(el)) score += 10
+    if (el.tagName === 'CANVAS') score += 4
+    if (el.tagName === 'IMG' && String(el.src || '').startsWith('data:image')) score += 6
+    cands.push({ el, score })
+  }
+  cands.sort((a, b) => b.score - a.score)
+  for (const c of cands) {
+    try {
+      if (c.el.tagName === 'IMG') {
+        const s = c.el.currentSrc || c.el.src || ''
+        if (s.startsWith('data:image')) return { ok: true, qr: s, kind: 'img' }
+      } else if (c.el.tagName === 'CANVAS') {
+        return { ok: true, qr: c.el.toDataURL('image/png'), kind: 'canvas' }
+      }
+    } catch (e) {}
+  }
+  return { ok: false, error: '页面上没找到二维码' }
+})()`
+
+function parseAwemeId(text) {
+  const s = String(text || '')
+  let m = /(?:video|note|share\/video)\/(\d{15,22})/.exec(s)
+  if (m) return m[1]
+  m = /\b(\d{19})\b/.exec(s)
+  return m ? m[1] : ''
+}
+
+export class DouyinCdp {
+  constructor({ profile, port = 9344 } = {}) {
+    this.profile = profile
+    this.port = port
+    this.cdp = null
+    this.pageId = ''
+    this.version = ''
+    this.frames = []          // [{ seq, data, t, ts }]
+    this.frameSeq = 0
+    this.casting = false
+    this.lastSeen = 0         // 前端最后一次来取帧的时间
+    this.lastUrl = ''
+    this.lastError = ''
+    this.busy = ''
+    this.launched = false
+  }
+
+  get alive() { return Boolean(this.cdp) }
+
+  async ensure() {
+    if (this.cdp) return this
+    if (this.busy) throw new Error('正在' + this.busy)
+    this.busy = '启动浏览器'
+    try {
+      let edge = ''
+      for (const p of EDGE_CANDIDATES) {
+        try { const st = await fs.stat(p); if (st.isFile()) { edge = p; break } } catch {}
+      }
+      if (!edge) throw new Error('找不到 Edge/Chrome 可执行文件')
+
+      let ver = await portAlive(this.port)
+      if (!ver) {
+        await fs.mkdir(this.profile, { recursive: true })
+        const argv = [
+          '--headless=new', '--disable-gpu', '--mute-audio',
+          `--remote-debugging-port=${this.port}`,
+          `--user-data-dir=${this.profile}`,
+          '--no-first-run', '--no-default-browser-check',
+          '--disable-features=Translate,MediaRouter',
+          '--autoplay-policy=no-user-gesture-required',
+          '--window-size=1280,860',
+          'about:blank',
+        ]
+        const child = spawn(edge, argv, { stdio: 'ignore', detached: true })
+        child.unref()
+        for (let i = 0; i < 60; i += 1) {
+          await sleep(300)
+          ver = await portAlive(this.port)
+          if (ver) break
+        }
+        if (!ver) throw new Error('浏览器起来了但调试端口没响应')
+        this.launched = true
+      }
+      this.version = ver.Browser || ''
+
+      let page = null
+      try {
+        const t = await httpJson(this.port, 'PUT', '/json/new?url=' + encodeURIComponent('about:blank'))
+        if (t && t.webSocketDebuggerUrl) page = t
+      } catch {}
+      if (!page) {
+        const list = await httpJson(this.port, 'GET', '/json/list')
+        page = (Array.isArray(list) ? list : []).find((x) => x.type === 'page' && x.webSocketDebuggerUrl)
+      }
+      if (!page) throw new Error('没有可用的浏览器标签')
+
+      this.pageId = page.id || ''
+      this.cdp = await Cdp.connect(page.webSocketDebuggerUrl)
+      await this.cdp.send('Page.enable')
+      await this.cdp.send('Runtime.enable')
+      await this.cdp.send('Network.enable')
+      this.cdp.on('Page.javascriptDialogOpening', () => {
+        this.cdp.send('Page.handleJavaScriptDialog', { accept: true }).catch(() => {})
+      })
+      this.cdp.on('Page.screencastFrame', (p) => {
+        this.frameSeq += 1
+        this.frames.push({ seq: this.frameSeq, data: p.data, ts: Date.now() })
+        if (this.frames.length > FRAME_KEEP) this.frames.shift()
+        this.cdp.send('Page.screencastFrameAck', { sessionId: p.sessionId }).catch(() => {})
+      })
+      await this.cast(true)
+      return this
+    } finally {
+      this.busy = ''
+    }
+  }
+
+  async cast(on) {
+    if (!this.cdp) return
+    try {
+      if (on && !this.casting) {
+        await this.cdp.send('Page.startScreencast', { format: 'jpeg', quality: 62, maxWidth: 900, everyNthFrame: 2 })
+        this.casting = true
+      } else if (!on && this.casting) {
+        await this.cdp.send('Page.stopScreencast')
+        this.casting = false
+      }
+    } catch { this.casting = false }
+  }
+
+  async open(input) {
+    await this.ensure()
+    const awemeId = parseAwemeId(input)
+    let url = ''
+    if (/^https?:\/\//.test(String(input || ''))) {
+      const raw = String(input).trim()
+      if (/v\.douyin\.com|iesdouyin\.com/.test(raw) && !awemeId) {
+        throw new Error('短链里没解析出作品号，请直接给作品页链接或完整分享文案')
+      }
+      url = awemeId ? `https://www.douyin.com/video/${awemeId}` : raw
+    } else if (awemeId) {
+      url = `https://www.douyin.com/video/${awemeId}`
+    } else {
+      throw new Error('没认出作品号')
+    }
+    this.lastUrl = url
+    await this.cdp.send('Page.navigate', { url })
+    // 等 video 缓冲
+    const until = Date.now() + 25000
+    let snap = null
+    while (Date.now() < until) {
+      await sleep(600)
+      snap = await this.cdp.eval(JS_SNAPSHOT)
+      if (snap && snap.video && snap.video.rs >= 2) break
+      if (snap && snap.captcha) break
+    }
+    try { await this.cdp.eval(`(() => { const v = document.querySelector('video'); if (v && v.paused) { v.muted = false; v.play().catch(()=>{}) } return true })()`) } catch {}
+    return { awemeId, url, snap: await this.snapshot() }
+  }
+
+  async snapshot() {
+    if (!this.cdp) return null
+    const s = await this.cdp.eval(JS_SNAPSHOT)
+    if (!s || s.__error) return null
+    return s
+  }
+
+  async frame(since) {
+    this.lastSeen = Date.now()
+    if (this.cdp && !this.casting) await this.cast(true)
+    const latest = this.frames[this.frames.length - 1] || null
+    if (!latest) return { ok: false, seq: since || 0 }
+    if (since && latest.seq <= Number(since)) return { ok: true, seq: latest.seq, fresh: false }
+    return {
+      ok: true, fresh: true, seq: latest.seq, ts: latest.ts,
+      dataUrl: 'data:image/jpeg;base64,' + latest.data,
+      cast: this.casting,
+    }
+  }
+
+  async recentFrames(n = 3) {
+    return this.frames.slice(-n).map((f) => f.data)
+  }
+
+  async play(on) {
+    if (!this.cdp) return null
+    await this.cdp.eval(`(() => {
+      const v = document.querySelector('video')
+      if (!v) return false
+      if (${on ? 'true' : 'false'}) v.play().catch(()=>{})
+      else v.pause()
+      return true
+    })()`)
+    return this.snapshot()
+  }
+
+  async seek(sec) {
+    if (!this.cdp) return null
+    await this.cdp.eval(`(() => {
+      const v = document.querySelector('video')
+      if (!v) return false
+      v.currentTime = Math.max(0, Math.min(v.duration || 1e9, ${Number(sec) || 0}))
+      return true
+    })()`)
+    return this.snapshot()
+  }
+
+  async loginQr() {
+    await this.ensure()
+    if (!this.lastUrl) await this.cdp.send('Page.navigate', { url: 'https://www.douyin.com/video/' })
+
+    const tryOnce = async () => {
+      const qr = await this.cdp.eval(JS_QR)
+      return qr && qr.ok ? qr : null
+    }
+
+    let qr = await tryOnce()
+    if (qr) return { ok: true, qr: qr.qr }
+
+    // 抖音的登录框是挂在 isTrusted 事件上的：el.click() 打不开，必须发真实鼠标事件
+    for (const js of [JS_LOGIN_BTN_PT, JS_COMMENT_BOX_PT]) {
+      const pt = await this.cdp.eval(js)
+      if (!pt || typeof pt.x !== 'number') continue
+      await this.clickPoint(pt.x, pt.y)
+      await sleep(2600)
+      qr = await tryOnce()
+      if (qr) return { ok: true, qr: qr.qr }
+    }
+    // 再等一等：有的机器上二维码是异步渲染的
+    await sleep(2000)
+    qr = await tryOnce()
+    if (qr) return { ok: true, qr: qr.qr }
+
+    const snap = await this.snapshot()
+    if (snap && snap.captcha) return { ok: false, captcha: true, error: '被抖音的人机验证拦住了，换一个作品页再试' }
+    return { ok: false, error: '没找到二维码（可能已经登录，或登录框没弹出来）' }
+  }
+
+  async clickPoint(x, y) {
+    if (!this.cdp) return
+    await this.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', clickCount: 0 })
+    await this.cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 })
+    await sleep(70)
+    await this.cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 })
+  }
+
+  async cookies() {
+    if (!this.cdp) return []
+    try {
+      const r = await this.cdp.send('Network.getCookies', { urls: ['https://www.douyin.com', 'https://www.douyin.com/'] })
+      return (r && r.cookies) || []
+    } catch { return [] }
+  }
+
+  async loginState() {
+    if (!this.cdp) return { ok: false, loggedIn: false, alive: false }
+    const cs = await this.cookies()
+    const names = cs.map((c) => c.name)
+    // 抖音的登录态标志：sessionid 系列（httpOnly，JS 读不到，但 CDP 能读）
+    const loggedIn = names.some((n) => /^sessionid/.test(n))
+    return {
+      ok: true, alive: true, loggedIn,
+      cookieCount: names.length,
+      marks: names.filter((n) => /session|sid|uid_tt|passport/.test(n)).slice(0, 8),
+    }
+  }
+
+  async stop() {
+    await this.cast(false)
+    if (this.pageId) { try { await httpJson(this.port, 'GET', '/json/close/' + this.pageId) } catch {} }
+    if (this.cdp) { this.cdp.close(); this.cdp = null }
+    this.pageId = ''
+    this.frames = []
+    this.frameSeq = 0
+    this.casting = false
+  }
+
+  /** 彻底关掉浏览器（退出插件 / 长时间没人用） */
+  async shutdown() {
+    await this.stop()
+    try {
+      const list = await httpJson(this.port, 'GET', '/json/list')
+      for (const t of Array.isArray(list) ? list : []) {
+        if (t.type === 'page') { try { await httpJson(this.port, 'GET', '/json/close/' + t.id) } catch {} }
+      }
+      const ver = await portAlive(this.port)
+      if (ver && ver.webSocketDebuggerUrl) {
+        const ws = await Cdp.connect(ver.webSocketDebuggerUrl)
+        await ws.send('Browser.close').catch(() => {})
+        ws.close()
+      }
+    } catch {}
+  }
+}
+
+export { parseAwemeId }

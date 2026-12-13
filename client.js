@@ -13,6 +13,8 @@ window.__ModuleLoader__.load({
       theme: 'dsh-whale-panel:theme',
       monitor: 'dsh-whale-panel:monitor',
       autoPlay: 'dsh-whale-panel:autoplay',
+      platform: 'dsh-whale-panel:platform',
+      dyTab: 'dsh-whale-panel:dytab',
     }
     /* localStorage 可能被浏览器禁用（隐私模式 / 配额满），所有读写都走这两个保险函数 */
     const lsGet = (k) => { try { return window.localStorage.getItem(k) } catch { return null } }
@@ -200,6 +202,35 @@ window.__ModuleLoader__.load({
           boxShadow: `0 10px 26px ${rgba(C.accent, 0.4)}`, fontWeight: 700,
           backdropFilter: 'blur(10px)',
         },
+        /* ---------------- 平台切换（1.33.0） ----------------
+         * 面板最上面那一行：左 B站 / 右 抖音。点一下整体换一套界面，
+         * 两套的状态、草稿、账号全部分开存，互不覆盖。
+         */
+        plat: {
+          display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 5, padding: '6px 8px',
+          borderBottom: `1px solid ${C.line}`, background: C.soft,
+        },
+        platBtn: {
+          display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 5,
+          padding: '6px 4px', borderRadius: 9, border: '1px solid transparent',
+          background: 'transparent', color: C.sub, font: 'inherit', fontSize: 12,
+          cursor: 'pointer', transition: 'background .15s ease, color .15s ease',
+        },
+        platOn: {
+          display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 5,
+          padding: '6px 4px', borderRadius: 9, cursor: 'pointer',
+          border: `1px solid ${rgba(C.accent, 0.45)}`,
+          background: `linear-gradient(180deg, ${rgba(C.accent, 0.22)}, ${rgba(C.accent, 0.06)})`,
+          color: C.accent, font: 'inherit', fontSize: 12, fontWeight: 700,
+        },
+        frame: {
+          width: '100%', height: 186, objectFit: 'contain', display: 'block',
+          borderRadius: 11, border: `1px solid ${C.line}`, background: '#08090C',
+        },
+        thumb: {
+          width: 54, height: 42, objectFit: 'cover', borderRadius: 7,
+          border: `1px solid ${C.line}`, background: '#08090C',
+        },
       }
     }
 
@@ -245,6 +276,355 @@ window.__ModuleLoader__.load({
       return { x: Math.max(16, window.innerWidth - 402), y: 84 }
     }
 
+    const DY_TABS = [
+      ['monitor', '监测', 'M3 12h3.6l2.1-5.2 3 10.4 2.4-5.2H21'],
+      ['comment', '评论', 'M4 5.5h16v10.5H9.6L4 20V5.5Z'],
+      ['record', '记录', 'M4 6h16M4 12h16M4 18h10'],
+    ]
+
+    /* ---------------- 抖音分区（1.33.0） ----------------
+     * 和白鲸台那套完全分开：自己的页签、自己的状态、自己的草稿与台账。
+     * 画面来自宿主拉起的无头 Edge（CDP screencast 帧），进度直接读 video.currentTime，
+     * 不是本地再播一遍 —— 所以「它看到的」和「你看到的」是同一份。
+     */
+    function DySection({ C, css, call, st }) {
+      const [tab, setTab] = useState(() => lsGet(KEYS.dyTab) || 'monitor')
+      const [url, setUrl] = useState('')
+      const [snap, setSnap] = useState(null)
+      const [frame, setFrame] = useState('')
+      const [thumbs, setThumbs] = useState([])
+      const [alive, setAlive] = useState(false)
+      const [loggedIn, setLoggedIn] = useState(false)
+      const [qr, setQr] = useState('')
+      const [busy, setBusy] = useState('')
+      const [note, setNote] = useState('')
+      const [text, setText] = useState('')
+      const [pick, setPick] = useState([])
+      const seq = useRef(0)
+      const tick = useRef(0)
+      const aliveRef = useRef(false)
+
+      useEffect(() => { lsSet(KEYS.dyTab, tab) }, [tab])
+
+      const req = useCallback(async (action, extra) => {
+        try {
+          const d = await call(action, extra)
+          if (d && d.ok === false && d.error) setNote(String(d.error))
+          return d || null
+        } catch (e) {
+          setNote(String(e.message || e))
+          return null
+        }
+      }, [call])
+
+      // 面板开着就每 1.2s 取一帧；每 3 拍同步一次标题/进度。浏览器没开就什么都不做（不会偷偷拉起）。
+      useEffect(() => {
+        let stopped = false
+        const run = async () => {
+          tick.current += 1
+          try {
+            if (tick.current % 3 === 1 || !aliveRef.current) {
+              const s = await call('dy.status')
+              if (stopped || !s) return
+              aliveRef.current = Boolean(s.alive)
+              setAlive(Boolean(s.alive))
+              setLoggedIn(Boolean(s.loggedIn))
+              if (s.snap) setSnap(s.snap)
+              if (!s.alive) return
+            }
+            if (!aliveRef.current) return
+            const f = await call('dy.frame', { since: seq.current })
+            if (stopped || !f || !f.ok) return
+            if (typeof f.seq === 'number') seq.current = f.seq
+            if (f.fresh && f.dataUrl) {
+              setFrame(f.dataUrl)
+              setThumbs((prev) => [f.dataUrl, ...prev].slice(0, 4))
+            }
+          } catch {}
+        }
+        run()
+        const id = setInterval(run, 1200)
+        return () => { stopped = true; clearInterval(id) }
+      }, [call])
+
+      // 二维码挂着的时候轮询登录状态：扫完自动收起
+      useEffect(() => {
+        if (!qr) return undefined
+        const id = setInterval(async () => {
+          const d = await call('dy.loginState').catch(() => null)
+          if (d && d.loggedIn) { setQr(''); setLoggedIn(true); setNote('已登录') }
+        }, 3000)
+        return () => clearInterval(id)
+      }, [qr, call])
+
+      const openVideo = async () => {
+        const input = url.trim()
+        if (!input) { setNote('先粘一个抖音链接'); return }
+        setBusy('open'); setNote('正在开浏览器、等首帧…')
+        const d = await req('dy.open', { input })
+        setBusy('')
+        if (d && d.ok) {
+          setSnap(d.snap || null)
+          aliveRef.current = true
+          setAlive(true)
+          setNote('已打开：' + String(d.snap?.title || '').slice(0, 28))
+        }
+      }
+
+      const doLogin = async () => {
+        setBusy('login'); setNote('')
+        const d = await req('dy.login')
+        setBusy('')
+        if (d && d.ok && d.qr) { setQr(d.qr); setNote('用抖音 App 扫一下（约 2 分钟有效）') }
+      }
+
+      const writeComment = async () => {
+        setBusy('cmt'); setNote('正在看这几帧…')
+        const d = await req('dy.comment', { frames: 3, title: snap?.title || '' })
+        setBusy('')
+        if (d && d.ok) { setText(d.text || ''); setNote('写好了 · 已存进抖音草稿区'); call('state').catch(() => {}) }
+        else if (d && d.skipped) { setText(''); setNote('跳过：' + (d.reason || '像广告/带货')) }
+      }
+
+      const pickFiles = (e) => {
+        const files = Array.from((e.target && e.target.files) || []).slice(0, 5)
+        if (!files.length) return
+        Promise.all(files.map((f) => new Promise((res) => {
+          const r = new FileReader()
+          r.onload = () => res(String(r.result || ''))
+          r.onerror = () => res('')
+          r.readAsDataURL(f)
+        }))).then((list) => {
+          const ok = list.filter(Boolean)
+          setPick(ok)
+          setNote(ok.length ? '选了 ' + ok.length + ' 张图' : '读图失败')
+        })
+      }
+
+      const commentFromPick = async () => {
+        if (!pick.length) return
+        setBusy('cmt2'); setNote('正在看这几张图…')
+        const d = await req('clip.comment', { platform: 'douyin', title: snap?.title || '', dataUrls: pick })
+        setBusy('')
+        if (d && d.ok) { setText(d.text || ''); setNote('写好了 · 已存进抖音草稿区'); call('state').catch(() => {}) }
+        else if (d && d.skipped) { setNote('跳过：' + (d.reason || '像广告/带货')) }
+      }
+
+      const copyText = () => {
+        try {
+          if (navigator.clipboard?.writeText) {
+            navigator.clipboard.writeText(text).then(() => setNote('已复制'), () => {})
+            return
+          }
+        } catch {}
+        setNote('复制失败，手动选一下')
+      }
+
+      const stopAll = async () => {
+        setBusy('stop')
+        await call('dy.stop').catch(() => {})
+        setBusy('')
+        aliveRef.current = false
+        setAlive(false)
+        setFrame('')
+        setSnap(null)
+        setNote('浏览器已关闭')
+      }
+
+      const v = snap?.video || null
+      const t = Number(v?.t || 0)
+      const dur = Number(v?.d || 0)
+      const ratio = dur > 0 ? Math.min(1, t / dur) : 0
+
+      const monitorPage = h('div', { style: { display: 'grid', gap: 8 } },
+        h('div', { style: css.card2 },
+          h('div', { style: css.secTitle }, '打开一条抖音'),
+          h('div', { style: { display: 'flex', gap: 6 } },
+            h('input', {
+              style: css.input, placeholder: '粘链接或整段分享文案',
+              value: url, onChange: (e) => setUrl(e.target.value),
+              onKeyDown: (e) => { if (e.key === 'Enter') openVideo() },
+            }),
+            h('button', { style: css.btnOn, disabled: busy === 'open', onClick: openVideo },
+              busy === 'open' ? '…' : '打开'),
+          ),
+          h('div', { style: css.faint },
+            alive
+              ? `${snap?.title ? String(snap.title).slice(0, 20) : '已启动'} · ${loggedIn ? '已登录' : '未登录'}`
+              : '浏览器没开。打开任意一条作品才拉起，你看不见窗口，画面直接进下面这张图。'),
+        ),
+
+        h('div', { style: css.card2 },
+          frame
+            ? h('img', { src: frame, style: css.frame, alt: '抖音画面' })
+            : h('div', { style: css.empty },
+                alive ? '正在等画面…' : '还没有画面'),
+          h('div', { style: css.bar },
+            h('div', {
+              style: {
+                width: `${ratio * 100}%`, height: '100%',
+                background: `linear-gradient(90deg, ${rgba(C.accent, 0.75)}, ${C.accent})`,
+                transition: 'width .4s linear',
+              },
+            })),
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, ...css.meta } },
+            h('span', { style: css.faint },
+              v ? `${t.toFixed(1)}s / ${dur ? dur.toFixed(1) + 's' : '—'}` : '— / —'),
+            h('span', { style: { flex: 1 } }),
+            h('span', { style: { ...css.faint, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 190 } },
+              snap?.author ? 'by ' + snap.author : ''),
+          ),
+          h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+            h('button', { style: v && !v.paused ? css.btnOn : css.btn, onClick: () => { req('dy.play', { on: true }); setNote('') } }, '播放'),
+            h('button', { style: v && v.paused ? css.btnOn : css.btn, onClick: () => req('dy.play', { on: false }) }, '暂停'),
+            alive
+              ? h('button', { style: css.btn, onClick: stopAll, disabled: busy === 'stop' }, '关掉浏览器')
+              : null,
+            h('button', { style: loggedIn ? css.btn : css.btnOn, onClick: doLogin, disabled: busy === 'login' },
+              busy === 'login' ? '取二维码…' : (loggedIn ? '重新扫码' : '扫码登录')),
+          ),
+          qr
+            ? h('div', { style: { ...css.qr, background: '#fff', borderRadius: 12 } },
+                h('img', { src: qr, style: css.qrImg, alt: '抖音登录二维码' }),
+                h('div', { style: { ...css.faint, color: '#475569' } }, '抖音 App → 右上角扫一扫 → 确认登录。扫完这里会自动收起。'),
+              )
+            : null,
+          note ? h('div', { style: css.meta }, note) : null,
+        ),
+      )
+
+      const commentPage = h('div', { style: { display: 'grid', gap: 8 } },
+        h('div', { style: css.card2 },
+          h('div', { style: css.secTitle }, '用画面帧写一条评论'),
+          h('div', { style: css.faint },
+            '它只看得见画面和标题 —— 不读评论区、不刷评论。带货/招商类会直接跳过。'),
+          thumbs.length
+            ? h('div', { style: { display: 'flex', gap: 4, flexWrap: 'wrap' } },
+                thumbs.map((s, i) => h('img', { key: i, src: s, style: css.thumb, alt: '画面帧' })))
+            : h('div', { style: css.empty }, '还没有画面。先去「监测」打开一条作品。'),
+          h('button', {
+            style: { ...css.primary, opacity: thumbs.length ? 1 : 0.5 },
+            disabled: !thumbs.length || busy === 'cmt', onClick: writeComment,
+          }, busy === 'cmt' ? '看着画面…' : '用最近 3 帧写评论'),
+        ),
+        h('div', { style: css.card2 },
+          h('div', { style: css.secTitle }, '或者自己选图'),
+          h('input', {
+            type: 'file', accept: 'image/png,image/jpeg', multiple: true,
+            style: { fontSize: 11.5 }, onChange: pickFiles,
+          }),
+          pick.length
+            ? h('div', { style: { display: 'flex', gap: 4, flexWrap: 'wrap' } },
+                pick.map((s, i) => h('img', { key: i, src: s, style: css.thumb, alt: '选的图' })))
+            : null,
+          pick.length
+            ? h('button', { style: css.btnOn, disabled: busy === 'cmt2', onClick: commentFromPick },
+                busy === 'cmt2' ? '看着图…' : '用这些图写评论')
+            : null,
+        ),
+        text
+          ? h('div', { style: css.card2 },
+              h('textarea', {
+                readOnly: true, value: text, style: { ...css.area, minHeight: 64, background: 'transparent' },
+              }),
+              h('div', { style: { display: 'flex', gap: 6 } },
+                h('button', { style: css.btn, onClick: copyText }, '复制'),
+                h('button', { style: css.btn, onClick: () => { setText(''); setNote('') } }, '清掉'),
+              ),
+            )
+          : null,
+        note ? h('div', { style: css.meta }, note) : null,
+      )
+
+      const recordPage = h('div', { style: { display: 'grid', gap: 8 } },
+        h('div', { style: css.card2 },
+          h('div', { style: css.secTitle }, `抖音草稿 ${(st?.dyDrafts || []).length} / 3`),
+          (st?.dyDrafts || []).length
+            ? (st.dyDrafts || []).map((d) => h('div', { key: d.id, style: css.item },
+                h('div', { style: css.meta }, `${String(d.at || '').slice(11, 16)} · ${(d.title || '无标题').slice(0, 22)}`),
+                h('div', { style: { fontSize: 12 } }, d.text),
+                h('div', { style: { display: 'flex', gap: 6 } },
+                  h('button', {
+                    style: css.btn,
+                    onClick: () => {
+                      try { navigator.clipboard?.writeText(d.text) } catch {}
+                      setNote('已复制一条草稿')
+                    },
+                  }, '复制'),
+                  h('button', {
+                    style: css.btn, onClick: async () => { await call('dy.drop', { id: d.id }).catch(() => {}) },
+                  }, '删掉'),
+                ),
+              ))
+            : h('div', { style: css.empty }, '还没有抖音草稿。草稿只留最近 3 条，旧的自动删。'),
+        ),
+        h('div', { style: css.card2 },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
+            h('span', { style: css.secTitle }, `看过的 ${(st?.dyHistory || []).length} 条`),
+            h('span', { style: { flex: 1 } }),
+            (st?.dyHistory || []).length
+              ? h('button', { style: css.btn, onClick: async () => { await call('dy.history.clear').catch(() => {}) } }, '清空')
+              : null,
+          ),
+          (st?.dyHistory || []).length
+            ? (st.dyHistory || []).map((x, i) => h('div', { key: i, style: { ...css.item, cursor: 'default' } },
+                h('div', { style: css.meta }, `${String(x.at || '').slice(5, 16).replace('T', ' ')} · ${x.author || '—'}`),
+                h('div', { style: { fontSize: 12 } }, String(x.title || '').slice(0, 40)),
+              ))
+            : h('div', { style: css.empty }, '它在抖音看过的东西会记在这儿（只留 20 条）。'),
+        ),
+      )
+
+      return [
+        h('div', { key: 'tabs', style: css.tabs },
+          DY_TABS.map(([key, label, d]) => h('button', {
+            key, style: tab === key ? css.tabOn : css.tab, onClick: () => setTab(key),
+          }, h(TabIcon, { d }), label))),
+
+        h('div', {
+          key: 'bar',
+          style: {
+            display: 'flex', alignItems: 'center', gap: 6, padding: '5px 12px',
+            borderBottom: `1px solid ${C.line}`, fontSize: 11, background: C.soft, color: C.sub,
+          },
+        },
+          h('span', {
+            style: {
+              width: 6, height: 6, borderRadius: 99, flex: '0 0 auto',
+              background: alive ? C.accent : C.faint,
+              boxShadow: alive ? `0 0 0 3px ${rgba(C.accent, 0.16)}` : 'none',
+            },
+          }),
+          h('span', { style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+            alive
+              ? `无头浏览器在跑 · ${v ? `${t.toFixed(1)}s` : '无画面'}${v?.paused ? ' · 暂停' : ''}`
+              : '抖音：浏览器没开'),
+          h('span', { style: { color: loggedIn ? C.accent : C.faint, flexShrink: 0 } },
+            loggedIn ? '已登录' : '未登录'),
+        ),
+
+        h('div', { key: 'body', style: css.body },
+          tab === 'monitor' ? monitorPage : tab === 'comment' ? commentPage : recordPage),
+
+        h('div', { key: 'foot', style: css.foot },
+          h('div', { style: css.bar },
+            h('div', {
+              style: {
+                width: `${ratio * 100}%`, height: '100%',
+                background: `linear-gradient(90deg, ${rgba(C.accent, 0.75)}, ${C.accent})`,
+                transition: 'width .4s linear',
+              },
+            })),
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
+            h('span', { style: css.faint },
+              `抖音 · 抓了 ${thumbs.length} 帧 · ${dur ? `${t.toFixed(1)}/${dur.toFixed(1)}s` : '未播放'}`),
+            h('span', { style: { flex: 1 } }),
+            h('span', { style: css.faint }, alive ? 'CDP 直连' : '待机'),
+          ),
+        ),
+      ]
+    }
+
     function Panel() {
       // ⚠️ 默认**收起**，而且收起状态**不持久化**：每次打开页面都只出现右下角一颗小图标，
       //    点一下才展开；展开过也不记，下次启动还是小图标。
@@ -253,6 +633,8 @@ window.__ModuleLoader__.load({
       const [open, setOpen] = useState(false)
       const [pos, setPos] = useState(readPos)
       const [tab, setTab] = useState(() => lsGet(KEYS.tab) || 'learn')
+      // 平台：'bili' | 'douyin'（1.33.0）。两套界面完全分开，切回来各自记住自己停在哪一页。
+      const [plat, setPlat] = useState(() => (lsGet(KEYS.platform) === 'douyin' ? 'douyin' : 'bili'))
       const [themeMode, setThemeMode] = useState(() => lsGet(KEYS.theme) || 'auto')
       const [sysDark, setSysDark] = useState(() =>
         window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches)
@@ -338,6 +720,7 @@ window.__ModuleLoader__.load({
       }, [open, call])
 
       useEffect(() => { lsSet(KEYS.tab, tab) }, [tab])
+      useEffect(() => { lsSet(KEYS.platform, plat) }, [plat])
       useEffect(() => { lsSet(KEYS.pos, JSON.stringify(pos)) }, [pos])
       useEffect(() => {
         lsSet(KEYS.monitor, monitorOn ? '1' : '0')
@@ -881,6 +1264,13 @@ window.__ModuleLoader__.load({
         )
       }
 
+      // 切换平台：界面立刻换，同时把选择写回宿主 state（重启后还是这个平台）
+      const switchMode = useCallback((m) => {
+        const next = m === 'douyin' ? 'douyin' : 'bili'
+        setPlat(next)
+        call('save', { patch: { platform: next === 'douyin' ? 'douyin' : 'bilibili' } }).catch(() => {})
+      }, [call])
+
       const s = st || {}
       const spent = Number(s.spentToday || 0)
       const daily = Number(s.dailyBudget || 0)
@@ -1077,24 +1467,17 @@ window.__ModuleLoader__.load({
 
       const runPage = h('div', { style: { display: 'grid', gap: 8 } },
         h('div', { style: css.card2 },
-          h('div', { style: css.secTitle }, '平台与账号'),
+          h('div', { style: css.secTitle }, '账号（B站）'),
+          // 平台只在面板最上面切一次；这里不再放第二个平台下拉（主人 2026-12-13 明确要求）
           h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
             h('span', {
               style: {
                 width: 8, height: 8, borderRadius: 99, flex: '0 0 auto',
-                background: (s.platform === 'xiaohongshu' ? '#FF2442'
-                  : s.platform === 'douyin' ? '#111827' : '#FB7299'),
-                boxShadow: `0 0 0 3px ${rgba(C.accent, 0.14)}`,
+                background: '#FB7299', boxShadow: `0 0 0 3px ${rgba(C.accent, 0.14)}`,
               },
             }),
-            h('select', {
-              style: { ...css.input, flex: 1 }, value: editValue('platform', s.platform || 'bilibili'),
-              onChange: (e) => editTyping('platform', e.target.value, (v) => (v)),
-            },
-              h('option', { value: 'bilibili' }, 'B站（已接入）'),
-              h('option', { value: 'xiaohongshu' }, '小红书（未接入）'),
-              h('option', { value: 'douyin' }, '抖音（未接入）'),
-            ),
+            h('span', { style: { ...css.meta, flex: 1 } }, 'B站 · 当前平台'),
+            h('span', { style: css.faint }, '换平台点最上面那行'),
           ),
           h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
             h('span', { style: { ...css.meta, flex: 1 } },
@@ -1939,8 +2322,9 @@ window.__ModuleLoader__.load({
               }),
             ),
             h('span', { style: css.title }, '白鲸台'),
-            // 总开关：放在最上面，一眼能看到、一下就能关掉整个插件
-            h('button', {
+            // 标题栏只放「当前平台」的东西：切到抖音时，B 站那个总开关/在线/待回全都收起来，
+            // 免得看着像「抖音也在被 B 站那套管着」。
+            plat === 'bili' ? h('button', {
               style: {
                 ...css.pill,
                 cursor: 'pointer',
@@ -1972,10 +2356,12 @@ window.__ModuleLoader__.load({
                 }),
               ),
               power ? '运行中' : '已关闭',
-            ),
-            h('span', { style: { ...css.pill, color: s.loggedIn ? C.accent : C.sub } },
-              s.loggedIn ? '在线' : '未登录'),
-            pendingNotes
+            ) : h('span', { style: { ...css.pill, color: C.accent } }, '抖音'),
+            plat === 'bili'
+              ? h('span', { style: { ...css.pill, color: s.loggedIn ? C.accent : C.sub } },
+                  s.loggedIn ? '在线' : '未登录')
+              : null,
+            plat === 'bili' && pendingNotes
               ? h('span', { style: { ...css.pill, color: AMBER, background: rgba(AMBER, 0.12), borderColor: rgba(AMBER, 0.28) } }, `${pendingNotes} 条待回`)
               : null,
           ),
@@ -1988,93 +2374,113 @@ window.__ModuleLoader__.load({
           }, '—'),
         ),
 
-        h('div', { style: css.tabs },
-          TABS.map(([key, label, d]) => h('button', {
-            key, style: tab === key ? css.tabOn : css.tab, onClick: () => setTab(key),
-          }, h(TabIcon, { d }), label))),
-
-        // 常驻状态条：不管停在哪一页，都知道它现在在干什么
-        h('div', {
-          style: {
-            display: 'flex', alignItems: 'center', gap: 6, padding: '5px 12px',
-            borderBottom: `1px solid ${C.line}`,
-            fontSize: 11, background: C.soft, color: C.sub,
-          },
-        },
-          h('span', {
-            style: {
-              width: 6, height: 6, borderRadius: 99, flex: '0 0 auto',
-              background: phaseInfo?.name === '空闲' ? C.faint : C.accent,
-              boxShadow: phaseInfo?.name === '空闲' ? 'none' : `0 0 0 3px ${rgba(C.accent, 0.16)}`,
-            },
-          }),
-          h('span', { style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
-            `${phaseInfo?.name || '空闲'}${phaseInfo?.detail ? ` · ${phaseInfo.detail}` : ''}`),
-          s.autoRun
-            ? (capBlocked
-                // 评论日上限用完 → 连播已经在宿主那边睡到明天 0 点，这里别显示成"0s 后"像卡住
-                ? h('span', { style: { color: AMBER, flexShrink: 0 }, title: `今日已发 ${capUsed} / 上限 ${capCount} 条` },
-                    '评论额度用完 · 明日继续')
-                : h('span', {
-                    style: { color: C.accent, flexShrink: 0 },
-                  }, s.runningSince
-                    ? '连播中'
-                    : (s.nextRunAt
-                        ? (() => {
-                            const sec = Math.max(0, Math.round((s.nextRunAt - Date.now()) / 1000))
-                            return sec >= 3600 ? `${Math.floor(sec / 3600)} 小时后` : `${sec}s 后`
-                          })()
-                        : '连播')))
-            : h('span', { style: { ...css.faint, flexShrink: 0 } }, '连播关'),
+        // 平台切换：面板最上面一行，左 B站 / 右 抖音。点一下整体换一套界面。
+        h('div', { style: css.plat },
+          h('button', {
+            style: plat === 'bili' ? css.platOn : css.platBtn,
+            title: 'B站：原来那套（学习 / 运行 / 监测 / 留言 / 记录）',
+            onClick: () => switchMode('bili'),
+          }, 'B站'),
+          h('button', {
+            style: plat === 'douyin' ? css.platOn : css.platBtn,
+            title: '抖音：无头浏览器看画面 + 写评论',
+            onClick: () => switchMode('douyin'),
+          }, '抖音'),
         ),
 
-        h('div', { style: css.body },
-          power
-            ? (pages[tab] || learnPage)
-            : h('div', {
-                style: {
-                  display: 'grid', gap: 8, placeItems: 'center',
-                  padding: '28px 14px', textAlign: 'center',
-                },
-              },
-                h('div', { style: { ...css.secTitle, fontSize: 13, color: C.sub } }, '总开关已关闭'),
-                h('div', { style: { ...css.faint, lineHeight: 1.7, maxWidth: 330 } },
-                  '插件装着，但什么都不做：不选片、不评论、不 @、不上报、不自动换片，也不会花 token。'),
-                h('button', {
-                  style: { ...css.btnOn, marginTop: 4 },
-                  onClick: togglePower,
-                }, '点这里恢复'),
-              ),
-        ),
+        plat === 'douyin'
+          ? h(DySection, { C, css, call, st: s })
+          : [
+            h('div', { key: 'tabs', style: css.tabs },
+              TABS.map(([key, label, d]) => h('button', {
+                key, style: tab === key ? css.tabOn : css.tab, onClick: () => setTab(key),
+              }, h(TabIcon, { d }), label))),
 
-        h('div', { style: css.foot },
-          h('div', { style: css.bar },
+            // 常驻状态条：不管停在哪一页，都知道它现在在干什么
             h('div', {
+              key: 'bar',
               style: {
-                width: `${ratio * 100}%`, height: '100%',
-                background: ratio >= 0.9
-                  ? `linear-gradient(90deg, ${rgba(AMBER, 0.8)}, ${AMBER})`
-                  : `linear-gradient(90deg, ${rgba(C.accent, 0.75)}, ${C.accent})`,
-                transition: 'width .25s ease',
+                display: 'flex', alignItems: 'center', gap: 6, padding: '5px 12px',
+                borderBottom: `1px solid ${C.line}`,
+                fontSize: 11, background: C.soft, color: C.sub,
               },
-            })),
-          h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
-            h('span', { style: css.faint },
-              `今日 ¥${spent.toFixed(2)} / ¥${daily.toFixed(2)} · ${s.runsToday || 0} 轮`),
-            h('span', { style: { flex: 1 } }),
-            note
-              ? h('span', {
-                  style: {
-                    ...css.faint, maxWidth: 200, overflow: 'hidden',
-                    textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+            },
+              h('span', {
+                style: {
+                  width: 6, height: 6, borderRadius: 99, flex: '0 0 auto',
+                  background: phaseInfo?.name === '空闲' ? C.faint : C.accent,
+                  boxShadow: phaseInfo?.name === '空闲' ? 'none' : `0 0 0 3px ${rgba(C.accent, 0.16)}`,
+                },
+              }),
+              h('span', { style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+                `${phaseInfo?.name || '空闲'}${phaseInfo?.detail ? ` · ${phaseInfo.detail}` : ''}`),
+              s.autoRun
+                ? (capBlocked
+                    // 评论日上限用完 → 连播已经在宿主那边睡到明天 0 点，这里别显示成"0s 后"像卡住
+                    ? h('span', { style: { color: AMBER, flexShrink: 0 }, title: `今日已发 ${capUsed} / 上限 ${capCount} 条` },
+                        '评论额度用完 · 明日继续')
+                    : h('span', {
+                        style: { color: C.accent, flexShrink: 0 },
+                      }, s.runningSince
+                        ? '连播中'
+                        : (s.nextRunAt
+                            ? (() => {
+                                const sec = Math.max(0, Math.round((s.nextRunAt - Date.now()) / 1000))
+                                return sec >= 3600 ? `${Math.floor(sec / 3600)} 小时后` : `${sec}s 后`
+                              })()
+                            : '连播')))
+                : h('span', { style: { ...css.faint, flexShrink: 0 } }, '连播关'),
+            ),
+
+            h('div', { key: 'body', style: css.body },
+              power
+                ? (pages[tab] || learnPage)
+                : h('div', {
+                    style: {
+                      display: 'grid', gap: 8, placeItems: 'center',
+                      padding: '28px 14px', textAlign: 'center',
+                    },
                   },
-                  title: note,
-                }, note)
-              : null,
-          ),
-        ),
+                    h('div', { style: { ...css.secTitle, fontSize: 13, color: C.sub } }, '总开关已关闭'),
+                    h('div', { style: { ...css.faint, lineHeight: 1.7, maxWidth: 330 } },
+                      '插件装着，但什么都不做：不选片、不评论、不 @、不上报、不自动换片，也不会花 token。'),
+                    h('button', {
+                      style: { ...css.btnOn, marginTop: 4 },
+                      onClick: togglePower,
+                    }, '点这里恢复'),
+                  ),
+            ),
+
+            h('div', { key: 'foot', style: css.foot },
+              h('div', { style: css.bar },
+                h('div', {
+                  style: {
+                    width: `${ratio * 100}%`, height: '100%',
+                    background: ratio >= 0.9
+                      ? `linear-gradient(90deg, ${rgba(AMBER, 0.8)}, ${AMBER})`
+                      : `linear-gradient(90deg, ${rgba(C.accent, 0.75)}, ${C.accent})`,
+                    transition: 'width .25s ease',
+                  },
+                })),
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
+                h('span', { style: css.faint },
+                  `今日 ¥${spent.toFixed(2)} / ¥${daily.toFixed(2)} · ${s.runsToday || 0} 轮`),
+                h('span', { style: { flex: 1 } }),
+                note
+                  ? h('span', {
+                      style: {
+                        ...css.faint, maxWidth: 200, overflow: 'hidden',
+                        textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+                      },
+                      title: note,
+                    }, note)
+                  : null,
+              ),
+            ),
+          ],
       )
     }
+
 
     return {
       inject: ['slots'],

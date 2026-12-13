@@ -59,6 +59,9 @@ const store = {}
 // 只能从 localStorage 预置（客户端就是这么恢复页签的）。
 const tabArg = process.argv.find((a) => a.startsWith('--tab='))
 if (tabArg) store['dsh-whale-panel:tab'] = tabArg.slice('--tab='.length)
+// `--plat=douyin`：面板最上面那个平台开关是字符串型 useState，同样只能从 localStorage 预置
+const platArg = process.argv.find((a) => a.startsWith('--plat='))
+if (platArg) store['dsh-whale-panel:platform'] = platArg.slice('--plat='.length)
 global.window = {
   localStorage: {
     getItem: (k) => (k in store ? store[k] : null),
@@ -114,6 +117,8 @@ const React = {
   Fragment: 'fragment',
 }
 
+const PANEL_ID = (process.argv.find((a) => a.startsWith('--panel=')) || '--panel=whale-panel').slice(8)
+const comps = new Map()
 let Comp = null
 global.window.__ModuleLoader__ = {
   load: ({ factory }) => {
@@ -124,7 +129,7 @@ global.window.__ModuleLoader__ = {
     mod.apply({
       slots: {
         inject: (name, fn) => fn(),
-        register: (opts, C) => { Comp = C },
+        register: (opts, C) => { comps.set(String(opts?.id || ''), C); if (String(opts?.id || '') === PANEL_ID) Comp = C },
       },
     })
   },
@@ -137,7 +142,10 @@ try {
   console.error('模块加载就抛了：\n' + e.stack)
   process.exit(1)
 }
-if (!Comp) { console.error('没抓到组件（slots.register 没被调用？）'); process.exit(1) }
+if (!Comp) {
+  console.error('没抓到组件：想要 ' + PANEL_ID + '，实际注册了 ' + (comps.size ? [...comps.keys()].join(', ') : '（无）'))
+  process.exit(1)
+}
 
 let tree
 try {
@@ -159,6 +167,18 @@ const walk = (n, trail) => {
   nodes += 1
   if (seen.has(n)) return
   seen.add(n)
+  // 函数组件就地执行一遍：这样内层组件（抖音分区、图标、开关）真有毛病也能在这里炸出来
+  if (typeof n.type === 'function') {
+    let inner
+    try {
+      inner = n.type(n.props || {})
+    } catch (e) {
+      bad.push(trail + '>' + (n.type.name || 'fn') + ' 渲染抛错：' + (e && e.message))
+      return
+    }
+    walk(inner, trail + '>' + (n.type.name || 'fn'))
+    return
+  }
   const kids = [...(n.children || [])]
   if (n.props && n.props.children !== undefined) kids.push(n.props.children)
   kids.forEach((c) => walk(c, trail + '>' + String(n.type)))
