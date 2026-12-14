@@ -137,7 +137,8 @@ async function launch({ port = 9333, profile, headed = false, waitMs = 0, window
 
   const argv = []
   if (!headed) {
-    argv.push('--headless=new', '--disable-gpu', '--mute-audio')
+    // 同 douyincdp.js：Edge 159 在无头下不加 --no-sandbox 可能连上 WS 但 Page.enable 永远没响应
+    argv.push('--headless=new', '--disable-gpu', '--mute-audio', '--no-sandbox')
   }
   argv.push(
     `--remote-debugging-port=${port}`,

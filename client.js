@@ -428,6 +428,8 @@ window.__ModuleLoader__.load({
         const d = await req('dy.login')
         setBusy('')
         if (d && d.ok && d.qr) { setQr(d.qr); setNote('用抖音 App 扫一下（约 2 分钟有效）') }
+        // 后端发现其实已经登录了：别再挂着「扫码登录」按钮，切成「退登」。
+        else if (d && d.alreadyLoggedIn) { setQr(''); setLoggedIn(true); setNote('抖音已经登录了') }
       }
 
       const writeComment = async () => {

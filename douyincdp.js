@@ -284,6 +284,10 @@ export class DouyinCdp {
         await fs.mkdir(this.profile, { recursive: true })
         const argv = [
           '--headless=new', '--disable-gpu', '--mute-audio',
+          // 2026-12-14 实测：这只 Edge（159）不加 --no-sandbox 时，WS 连上了
+          // 但 Page.enable / Runtime.evaluate 一直不返回（30s 超时）→ 扫码弹不出。
+          // 专用 profile 只访问抖音，这里关掉渲染进程沙箱换稳定。
+          '--no-sandbox',
           `--remote-debugging-port=${this.port}`,
           `--user-data-dir=${this.profile}`,
           '--no-first-run', '--no-default-browser-check',
@@ -340,20 +344,41 @@ export class DouyinCdp {
         this.pageId = again.id || ''
         this.cdp = await Cdp.connect(again.webSocketDebuggerUrl)
       }
-      await this.cdp.send('Page.enable')
-      await this.cdp.send('Runtime.enable')
-      await this.cdp.send('Network.enable')
-      this.cdp.on('Page.javascriptDialogOpening', () => {
-        this.cdp.send('Page.handleJavaScriptDialog', { accept: true }).catch(() => {})
-      })
-      this.cdp.on('Page.screencastFrame', (p) => {
-        this.frameSeq += 1
-        this.frames.push({ seq: this.frameSeq, data: p.data, ts: Date.now() })
-        if (this.frames.length > FRAME_KEEP) this.frames.shift()
-        this.cdp.send('Page.screencastFrameAck', { sessionId: p.sessionId }).catch(() => {})
-      })
-      await this.cast(true)
-      return this
+      // 连上 WS 不等于能发命令：renderer 没起来时 Page.enable 会挂到超时。
+      // 这里失败必须把 cdp 清掉，否则后面每个动作都以为「还活着」，一直超时（2026-12-14 实测）。
+      const cdp = this.cdp
+      try {
+        await cdp.send('Page.enable')
+        await cdp.send('Runtime.enable')
+        await cdp.send('Network.enable')
+        cdp.on('Page.javascriptDialogOpening', () => {
+          cdp.send('Page.handleJavaScriptDialog', { accept: true }).catch(() => {})
+        })
+        cdp.on('Page.screencastFrame', (p) => {
+          this.frameSeq += 1
+          this.frames.push({ seq: this.frameSeq, data: p.data, ts: Date.now() })
+          if (this.frames.length > FRAME_KEEP) this.frames.shift()
+          cdp.send('Page.screencastFrameAck', { sessionId: p.sessionId }).catch(() => {})
+        })
+        // 浏览器中途崩了 / 被关掉：把会话清掉，下次动作会重新 ensure()。
+        cdp.ws?.addEventListener?.('close', () => {
+          if (this.cdp === cdp) {
+            this.cdp = null
+            this.pageId = ''
+            this.casting = false
+          }
+        })
+        await this.cast(true)
+        return this
+      } catch (e) {
+        try { cdp.close() } catch {}
+        if (this.cdp === cdp) {
+          this.cdp = null
+          this.pageId = ''
+          this.casting = false
+        }
+        throw e
+      }
     } finally {
       this.busy = ''
     }
@@ -426,9 +451,11 @@ export class DouyinCdp {
 
   async snapshot() {
     if (!this.cdp) return null
-    const s = await this.cdp.eval(JS_SNAPSHOT)
-    if (!s || s.__error) return null
-    return s
+    try {
+      const s = await this.cdp.eval(JS_SNAPSHOT)
+      if (!s || s.__error) return null
+      return s
+    } catch { return null }
   }
 
   async frame(since) {
@@ -597,51 +624,66 @@ export class DouyinCdp {
     await this.ensure()
     // 已经登录了就不折腾：直接告诉界面「你登着呢」
     const ls = await this.loginState()
-    if (ls.loggedIn) return { ok: false, alreadyLoggedIn: true, error: '抖音已经登录了（要换号先点「重新扫码」里的退登）' }
-    // ⚠️ 别乱导航：1.33.1 之前这里在「还没打开过作品」时会跳到 `https://www.douyin.com/video/`
-    //    —— 那个地址本来就是抖音的 404 页（「这个不活了」），主人一扫码就看见一片 404。
-    //    现在：没有作品页就明确说清楚，让用户先打开一条。
-    const before = await this.snapshot()
-    // 判定标准跟 open() 一致：元素在不算数，得有真播放器（rs>0 且 w>0）
-    const onVideoPage = Boolean(before && before.video && before.video.rs > 0 && before.video.w > 0)
-    if (!onVideoPage) {
-      // 1.33.8：不再要求用户「先粘链接」。没作品页就自己找起点把登录框带出来。
-      const ev = await this.ensureVideo()
-      if (!ev.ok) {
-        if (before && before.captcha) {
-          return { ok: false, captcha: true, error: '当前页面被人机验证拦住了，换个作品页再扫码' }
-        }
-        return {
-          ok: false,
-          error: ev.error || '没能打开起点视频：粘一条作品链接再扫码',
-        }
-      }
-    }
+    if (ls.loggedIn) return { ok: false, alreadyLoggedIn: true, error: '抖音已经登录了（要换号先点「退登」再扫）' }
 
     const tryOnce = async () => {
-      const qr = await this.cdp.eval(JS_QR)
-      return qr && qr.ok ? qr : null
+      try {
+        const qr = await this.cdp.eval(JS_QR)
+        return qr && qr.ok ? qr : null
+      } catch { return null }
     }
-
-    let qr = await tryOnce()
-    if (qr) return { ok: true, qr: qr.qr }
-
-    // 抖音的登录框是挂在 isTrusted 事件上的：el.click() 打不开，必须发真实鼠标事件
-    for (const js of [JS_LOGIN_BTN_PT, JS_COMMENT_BOX_PT]) {
-      const pt = await this.cdp.eval(js)
-      if (!pt || typeof pt.x !== 'number') continue
-      await this.clickPoint(pt.x, pt.y)
-      await sleep(2600)
+    // 在当前页找二维码：已经弹着就直接拿；没弹就点顶栏「登录」/评论区。
+    // 抖音的登录框挂在 isTrusted 事件上：el.click() 打不开，必须发真实鼠标事件。
+    const attempt = async () => {
+      let qr = await tryOnce()
+      if (qr) return { qr }
+      let snap = null
+      try { snap = await this.snapshot() } catch {}
+      if (snap && snap.captcha) return { captcha: true }
+      for (const js of [JS_LOGIN_BTN_PT, JS_COMMENT_BOX_PT]) {
+        let pt = null
+        try { pt = await this.cdp.eval(js) } catch {}
+        if (!pt || typeof pt.x !== 'number') continue
+        await this.clickPoint(pt.x, pt.y)
+        await sleep(2600)
+        qr = await tryOnce()
+        if (qr) return { qr }
+      }
+      // 再等一等：有的机器上二维码是异步渲染的
+      await sleep(1500)
       qr = await tryOnce()
-      if (qr) return { ok: true, qr: qr.qr }
+      return { qr }
     }
-    // 再等一等：有的机器上二维码是异步渲染的
-    await sleep(2000)
-    qr = await tryOnce()
-    if (qr) return { ok: true, qr: qr.qr }
 
-    const snap = await this.snapshot()
-    if (snap && snap.captcha) return { ok: false, captcha: true, error: '被抖音的人机验证拦住了，换一个作品页再试' }
+    // 1) 当前页（通常是作品页）：直接试
+    let r = await attempt()
+    if (r.qr) return { ok: true, qr: r.qr.qr }
+
+    // 2) 没有作品页 / 被验证码拦了 → 去 `/follow`。
+    //    `/follow` 是「登录后即可关注」的落地页，登录框自己会弹出来。
+    //    2026-12-14 实测：无头 + 未登录时 `/`、`/jingxuan`、`/video/<id>` 都可能弹验证码，
+    //    `/follow` 是干净的 —— 扫码不再依赖作品页，也就不会被「先开一条视频」卡住。
+    let before = null
+    try { before = await this.snapshot() } catch {}
+    const onFollow = /\/follow(?:$|[?#])/.test(String(before?.url || ''))
+    if (!onFollow) {
+      await this.cdp.send('Page.navigate', { url: 'https://www.douyin.com/follow' })
+      // 等登录框 / 二维码渲染（页面跳转中 eval 可能失败，tryOnce 已经吞掉）
+      for (let i = 0; i < 12; i += 1) {
+        await sleep(1000)
+        const q = await tryOnce()
+        if (q) return { ok: true, qr: q.qr }
+        let s = null
+        try { s = await this.snapshot() } catch {}
+        if (s && s.captcha) break
+      }
+      r = await attempt()
+      if (r.qr) return { ok: true, qr: r.qr.qr }
+    }
+
+    let snap = null
+    try { snap = await this.snapshot() } catch {}
+    if (snap && snap.captcha) return { ok: false, captcha: true, error: '被抖音的人机验证拦住了：等一分钟再点扫码，或先打开一条作品' }
     return { ok: false, error: '没找到二维码（可能已经登录，或登录框没弹出来）' }
   }
 
