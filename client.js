@@ -1285,6 +1285,17 @@ window.__ModuleLoader__.load({
        * 带「确认」的数字输入：去掉上下箭头（`type=text` + 自己校验），
        * 改完按确认（或回车）才存。比自动保存准，也不会因为滚轮/方向键误改数值。
        */
+      // 「单条视频最多看多久」的确认：输入框是分钟，state 是秒
+      const commitDwellMin = () => {
+        const raw = Object.prototype.hasOwnProperty.call(edits, 'dwellMin')
+          ? Number(edits.dwellMin)
+          : Number(s?.dwellSec ?? 300) / 60
+        if (!Number.isFinite(raw)) { setNote('请输入数字'); return }
+        const sec = Math.round(Math.min(60, Math.max(0.5, raw)) * 60)
+        bumpEdits('dwellMin', String(sec / 60))
+        saveQuietly({ dwellSec: sec }).catch(() => {})
+      }
+
       const numField = (k, serverVal, { min, max, step, width = 72, unit } = {}) => {
         const raw = String(editValue(k, serverVal ?? ''))
         const n = Number(raw)
@@ -1793,31 +1804,27 @@ window.__ModuleLoader__.load({
                       : '每轮跑完生成 → 合规自检 → 通过就自动发，不通过压成草稿'),
                 h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, marginTop: 2 } },
                   h('span', { style: { ...css.label, flex: 1 } }, '单条视频最多看多久（分钟）'),
-                  // 界面填分钟、存的秒：用 numField 但换一套键名，写盘前 ×60
+                  // 界面填分钟、state 里存秒。
+                  // ⚠️ 编辑缓冲 `edits.dwellMin` 里存的是**分钟**，而 `s.dwellSec` 是**秒** ——
+                  //    以前把两者塞进同一个 `editValue('dwellMin', s.dwellSec)`，一输入就被再除以 60，
+                  //    每调一次缩 60 倍（最后显示 4.07e-7，主人截图那个）。现在分开：有缓冲就读缓冲的原样，
+                  //    没缓冲才用秒折算成分钟。
                   h('input', {
                     style: { ...css.input, width: 60 },
                     type: 'text', inputMode: 'decimal',
-                    value: String(Number(editValue('dwellMin', s.dwellSec ?? 300)) / 60),
+                    value: Object.prototype.hasOwnProperty.call(edits, 'dwellMin')
+                      ? String(edits.dwellMin)
+                      : String(Number(s.dwellSec ?? 300) / 60),
                     onChange: (e) => bumpEdits('dwellMin', e.target.value),
                     onKeyDown: (e) => {
                       if (e.key !== 'Enter') return
-                      const m = Number(editValue('dwellMin', s.dwellSec ?? 300))
-                      if (!Number.isFinite(m)) { setNote('请输入数字'); return }
-                      const sec = Math.round(Math.min(60, Math.max(0.5, m)) * 60)
-                      bumpEdits('dwellMin', String(sec / 60))
-                      saveQuietly({ dwellSec: sec }).catch(() => {})
+                      commitDwellMin()
                     },
                   }),
                   h('button', {
                     style: { ...css.btnOn, fontSize: 10.5, padding: '3px 8px' },
                     title: '确认（回车）',
-                    onClick: () => {
-                      const m = Number(editValue('dwellMin', s.dwellSec ?? 300))
-                      if (!Number.isFinite(m)) { setNote('请输入数字'); return }
-                      const sec = Math.round(Math.min(60, Math.max(0.5, m)) * 60)
-                      bumpEdits('dwellMin', String(sec / 60))
-                      saveQuietly({ dwellSec: sec }).catch(() => {})
-                    },
+                    onClick: commitDwellMin,
                   }, '确认'),
                 ),
                 h('span', { style: css.faint },
