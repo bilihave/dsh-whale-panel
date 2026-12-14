@@ -409,6 +409,20 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const startWatch = async () => {
+        setBusy('start'); setNote('')
+        const d = await req('dy.start')
+        setBusy('')
+        if (d && d.ok) {
+          if (d.snap) setSnap(d.snap)
+          aliveRef.current = true
+          setAlive(true)
+          setNote('开始刷了 · 看完自动下一条')
+          // 若状态里已拿到登录态，这里顺手刷一下；没有就等下一次 status 轮询
+          call('state').catch(() => {})
+        }
+      }
+
       const doLogin = async () => {
         setBusy('login'); setNote('')
         const d = await req('dy.login')
@@ -476,20 +490,40 @@ window.__ModuleLoader__.load({
 
       const monitorPage = h('div', { style: { display: 'grid', gap: 8 } },
         h('div', { style: css.card2 },
-          h('div', { style: css.secTitle }, '打开一条抖音'),
-          h('div', { style: { display: 'flex', gap: 6 } },
-            h('input', {
-              style: css.input, placeholder: '粘链接或整段分享文案',
-              value: url, onChange: (e) => setUrl(e.target.value),
-              onKeyDown: (e) => { if (e.key === 'Enter') openVideo() },
-            }),
-            h('button', { style: css.btnOn, disabled: busy === 'open', onClick: openVideo },
-              busy === 'open' ? '…' : '打开'),
+          h('div', { style: css.secTitle }, '刷抖音'),
+          // 不用粘链接：点「开始刷」自己找起点（上次看的 / 默认一条），之后按抖音右侧推荐一条条翻
+          h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+            h('button', {
+              style: { ...css.primary, flex: 1, minWidth: 96, padding: '7px 10px' },
+              disabled: busy === 'start', onClick: startWatch,
+            }, busy === 'start' ? '启动中…' : (alive ? '继续刷' : '开始刷')),
+            loggedIn
+              ? h('button', {
+                  style: css.btn,
+                  onClick: async () => {
+                    await call('dy.logout').catch(() => {})
+                    setLoggedIn(false)
+                    setQr('')
+                    setNote('已退出抖音登录')
+                  },
+                }, '退登')
+              : h('button', { style: css.btnOn, disabled: busy === 'login', onClick: doLogin },
+                  busy === 'login' ? '取二维码…' : '扫码登录'),
           ),
           h('div', { style: css.faint },
             alive
               ? `${snap?.title ? String(snap.title).slice(0, 20) : '已启动'} · ${loggedIn ? '已登录' : '未登录'}`
-              : '浏览器没开。打开任意一条作品才拉起，你看不见窗口，画面直接进下面这张图。'),
+              : '点「开始刷」，看不见的浏览器自己起来；画面直接进下面这张图。'),
+          // 想指定某条作品时才用这里（可选）
+          h('div', { style: { display: 'flex', gap: 6 } },
+            h('input', {
+              style: css.input, placeholder: '也可以粘作品链接（可选）',
+              value: url, onChange: (e) => setUrl(e.target.value),
+              onKeyDown: (e) => { if (e.key === 'Enter') openVideo() },
+            }),
+            h('button', { style: css.btn, disabled: busy === 'open', onClick: openVideo },
+              busy === 'open' ? '…' : '打开这条'),
+          ),
         ),
 
         h('div', { style: css.card2 },
@@ -524,25 +558,7 @@ window.__ModuleLoader__.load({
                   onClick: async () => { setBusy('next'); await req('dy.next'); setBusy('') },
                 }, busy === 'next' ? '翻下一条…' : '下一条')
               : null,
-            // 还没有作品页就别让点「扫码登录」——登录框只会在作品页里弹出来（1.33.2）
-            !v
-              ? h('button', {
-                  style: { ...css.btn, opacity: 0.55, cursor: 'not-allowed' },
-                  title: '先打开一条作品：登录框要在作品页里才会弹出来',
-                  onClick: () => setNote('先在上面粘一条作品链接点「打开」，再来扫码'),
-                }, '先打开作品')
-              : loggedIn
-                ? h('button', {
-                    style: css.btn,
-                    onClick: async () => {
-                      await call('dy.logout').catch(() => {})
-                      setLoggedIn(false)
-                      setQr('')
-                      setNote('已退出抖音登录')
-                    },
-                  }, '退登')
-                : h('button', { style: css.btnOn, onClick: doLogin, disabled: busy === 'login' },
-                    busy === 'login' ? '取二维码…' : '扫码登录'),
+            // 登录/退登已经搬到上面那张卡（1.33.8：扫码不再要求先打开作品）
           ),
           h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
             h('span', { style: { ...css.meta, flex: 1 } }, '看完自动下一条（按抖音右侧的推荐列表走）'),

@@ -32,6 +32,12 @@ const EDGE_CANDIDATES = [
 
 export const FRAME_KEEP = 8
 
+/**
+ * 起点兜底视频：只在「没打开过任何作品、也没有历史」时用来把登录框/自动刷带起来。
+ * 任意一条公开作品都行；万一它没了，ensureVideo 会报错，让用户粘一条链接即可。
+ */
+export const SEED_VIDEO_ID = '7718793669511367971'
+
 function httpJson(port, method, p) {
   return new Promise((resolve, reject) => {
     const req = http.request({ host: '127.0.0.1', port, path: p, method }, (res) => {
@@ -271,8 +277,10 @@ export class DouyinCdp {
       }
       if (!edge) throw new Error('找不到 Edge/Chrome 可执行文件')
 
-      let ver = await portAlive(this.port)
-      if (!ver) {
+      // 起浏览器（端口已经有人开着就直接复用）
+      const boot = async () => {
+        let ver = await portAlive(this.port)
+        if (ver) return ver
         await fs.mkdir(this.profile, { recursive: true })
         const argv = [
           '--headless=new', '--disable-gpu', '--mute-audio',
@@ -293,22 +301,45 @@ export class DouyinCdp {
         }
         if (!ver) throw new Error('浏览器起来了但调试端口没响应')
         this.launched = true
+        return ver
       }
+
+      let ver = await boot()
       this.version = ver.Browser || ''
 
+      // 刚 shutdown 完马上又拉起时，端口可能还半死不活：新建标签会 socket hang up / 拿不到页。
+      // 失败就等一下，端口真没了就重新起一只（1.33.8 踩过：关掉后立刻点扫码登录）。
       let page = null
-      try {
-        const t = await httpJson(this.port, 'PUT', '/json/new?url=' + encodeURIComponent('about:blank'))
-        if (t && t.webSocketDebuggerUrl) page = t
-      } catch {}
-      if (!page) {
-        const list = await httpJson(this.port, 'GET', '/json/list')
-        page = (Array.isArray(list) ? list : []).find((x) => x.type === 'page' && x.webSocketDebuggerUrl)
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        try {
+          const t = await httpJson(this.port, 'PUT', '/json/new?url=' + encodeURIComponent('about:blank'))
+          if (t && t.webSocketDebuggerUrl) page = t
+        } catch {}
+        if (!page) {
+          try {
+            const list = await httpJson(this.port, 'GET', '/json/list')
+            page = (Array.isArray(list) ? list : []).find((x) => x.type === 'page' && x.webSocketDebuggerUrl)
+          } catch {}
+        }
+        if (page && page.webSocketDebuggerUrl) break
+        await sleep(700)
+        const still = await portAlive(this.port)
+        if (!still) { ver = await boot(); this.version = ver.Browser || '' }
       }
       if (!page) throw new Error('没有可用的浏览器标签')
 
       this.pageId = page.id || ''
-      this.cdp = await Cdp.connect(page.webSocketDebuggerUrl)
+      try {
+        this.cdp = await Cdp.connect(page.webSocketDebuggerUrl)
+      } catch (e) {
+        // 端口在、WS 连不上：多半是上一只浏览器还在收尾，等一会重连一次
+        await sleep(900)
+        const list = await httpJson(this.port, 'GET', '/json/list').catch(() => null)
+        const again = (Array.isArray(list) ? list : []).find((x) => x.type === 'page' && x.webSocketDebuggerUrl)
+        if (!again) throw e
+        this.pageId = again.id || ''
+        this.cdp = await Cdp.connect(again.webSocketDebuggerUrl)
+      }
       await this.cdp.send('Page.enable')
       await this.cdp.send('Runtime.enable')
       await this.cdp.send('Network.enable')
@@ -465,6 +496,20 @@ export class DouyinCdp {
   }
 
   /**
+   * 保证当前有一个能播的作品页。
+   * 「扫码登录」和「开始刷」都从这儿进 —— 用户不用先粘链接：
+   * 起点依次取 上次打开的作品 → 历史里第一条 → 内置兜底视频；都没有才需要用户给链接。
+   */
+  async ensureVideo() {
+    const s = await this.snapshot()
+    if (s && s.video && s.video.rs > 0 && s.video.w > 0) return { ok: true, snap: s, opened: false }
+    const seed = String(this.seedId || SEED_VIDEO_ID || '').trim()
+    if (!seed) return { ok: false, error: '还没有可用的起点视频，先粘一条作品链接' }
+    const r = await this.open(`https://www.douyin.com/video/${seed}`)
+    return { ok: !r.error, snap: r.snap, error: r.error || '', opened: true }
+  }
+
+  /**
    * 下一条：按作品页右侧的「推荐视频」列表往下走。
    * 为什么不用信息流：`/?recommend=1` 在无头里必弹滑块验证码，`/jingxuan` 是落地页没有播放器；
    * 只有 `/video/<id>` 是干净的 —— 而它右侧本来就有 10 条抖音自己的推荐（实测能直接打开并播放）。
@@ -560,13 +605,16 @@ export class DouyinCdp {
     // 判定标准跟 open() 一致：元素在不算数，得有真播放器（rs>0 且 w>0）
     const onVideoPage = Boolean(before && before.video && before.video.rs > 0 && before.video.w > 0)
     if (!onVideoPage) {
-      if (before && before.captcha) {
-        return { ok: false, captcha: true, error: '当前页面被人机验证拦住了，先打开一条作品再扫码' }
-      }
-      return {
-        ok: false,
-        needVideo: true,
-        error: '先在上面粘一条抖音作品链接、点「打开」，登录框要在作品页里才会弹出来',
+      // 1.33.8：不再要求用户「先粘链接」。没作品页就自己找起点把登录框带出来。
+      const ev = await this.ensureVideo()
+      if (!ev.ok) {
+        if (before && before.captcha) {
+          return { ok: false, captcha: true, error: '当前页面被人机验证拦住了，换个作品页再扫码' }
+        }
+        return {
+          ok: false,
+          error: ev.error || '没能打开起点视频：粘一条作品链接再扫码',
+        }
       }
     }
 

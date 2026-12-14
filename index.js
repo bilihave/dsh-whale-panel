@@ -3862,6 +3862,29 @@ export function apply(ctx) {
               ok: true, snap: r.snap, url: r.url, awemeId: r.awemeId, state: publicView(state),
             })
           }
+          // 起点：上次打开的作品 → 历史第一条。没有就用内置兜底（douyincdp 里的 SEED_VIDEO_ID）
+          const seedOf = (st) => {
+            const direct = String(st?.dy?.awemeId || '').trim()
+            if (direct) return direct
+            for (const h of st?.dyHistory || []) {
+              const m = String(h?.url || '').match(/\/video\/(\d{15,22})/)
+              if (m) return m[1]
+            }
+            return ''
+          }
+          if (sub === 'start') {
+            // 「开始刷」：不用粘链接，自己找起点把视频打开并开始播（之后由看门狗自动翻）
+            dy.seedId = seedOf(state)
+            const ev = await dy.ensureVideo()
+            if (!ev.ok) return sendJson(res, 200, { ok: false, error: ev.error || '打不开起点视频' })
+            await dy.play(true)
+            state.platform = 'douyin'
+            state.runningSince = 0
+            state.nextRunAt = 0
+            recordDy(state, ev.snap, ev.snap?.url || '')
+            await saveState(state)
+            return sendJson(res, 200, { ok: true, snap: await dy.snapshot(), state: publicView(state) })
+          }
           if (sub === 'status') {
             const snap = dy.alive ? await dy.snapshot() : null
             const ls = dy.alive ? await dy.loginState() : { loggedIn: false }
@@ -3883,6 +3906,8 @@ export function apply(ctx) {
             return sendJson(res, 200, { ok: true, snap })
           }
           if (sub === 'login') {
+            // 扫码登录也不要求先打开作品：没作品页就自己找起点把登录框带出来
+            dy.seedId = seedOf(state)
             return sendJson(res, 200, await dy.loginQr())
           }
           if (sub === 'loginState') {
