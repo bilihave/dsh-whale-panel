@@ -3231,7 +3231,9 @@ export function apply(ctx) {
         ]) if (k in patch) state[k] = patch[k]
         state.dailyBudget = Math.max(0, Number(state.dailyBudget) || 0)
         state.perRunBudget = Math.max(0, Number(state.perRunBudget) || 0)
-        state.commentDailyCap = Math.max(0, Math.min(20, Number(state.commentDailyCap) || 0))
+        // 评论日上限：原来硬夹在 20（主人调不动＝「数值调整出错」）。放到 200，够用了；
+        // 0 仍表示「不许评论」。
+        state.commentDailyCap = Math.max(0, Math.min(200, Number(state.commentDailyCap) || 0))
         state.mentionChance = Math.min(1, Math.max(0, Number(state.mentionChance ?? 0.5)))
         state.learnChance = Math.min(1, Math.max(0, Number(state.learnChance ?? 0.35)))
         state.decayDays = Math.min(60, Math.max(0.5, Number(state.decayDays ?? 7)))
@@ -3295,6 +3297,20 @@ export function apply(ctx) {
             }
           } else {
             log('info', `预算已更新，但额度仍不足：已用 ${qq.used} / 日额度 ${qq.dailyTokens}`)
+          }
+        }
+
+        // 评论上限一调（或评论档位一改）就立刻解除「额度用完」的封锁：
+        // 以前调到比已发数还大，capLockedDay 还在、nextRunAt 还指着明早 0 点，连播照旧睡着
+        // —— 用户看到的就是「数值改了也没反应」（主人 2026-12-14）。
+        if ('commentDailyCap' in patch || 'commentMode' in patch) {
+          const cq2 = commentQuota(state)
+          if (!cq2.reached) {
+            state.capBlockedDay = ''
+            if (Number(state.nextRunAt || 0) > Date.now() + 60_000) state.nextRunAt = 0
+            log('ok', `评论上限已调到 ${state.commentDailyCap}（今日已发 ${cq2.used}），连播恢复`)
+          } else {
+            log('info', `评论上限已调：今日已发 ${cq2.used} / 上限 ${cq2.cap}，还是满的`)
           }
         }
 

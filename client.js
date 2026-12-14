@@ -754,6 +754,10 @@ window.__ModuleLoader__.load({
       // 定时器里要读最新的 dwellSec，但它不该让 interval 重建，所以放 ref
       const stRef = useRef(null)
       useEffect(() => { stRef.current = st }, [st])
+      // 「谁的结果更新」：12s 轮询可能比 save 先发、却后到 → 把刚存的数值冲回旧值（跳变）。
+      // 每次请求发出去前领一个递增号，回来只认号更大的那份 state。
+      const stateSeq = useRef(0)
+      const stateApplied = useRef(0)
       const [busy, setBusy] = useState('')
       const [note, setNote] = useState('')
       const [items, setItems] = useState([])
@@ -800,13 +804,18 @@ window.__ModuleLoader__.load({
       const holdPoll = useCallback(() => Boolean(drag.current), [])
 
       const call = useCallback(async (action, extra) => {
+        const mySeq = ++stateSeq.current
         const res = await fetch(API, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ action, ...(extra || {}) }),
         })
         const data = await res.json()
-        if (data?.state) setSt(data.state)
+        // 只认号更大的 state：避免「12s 轮询先发后到」把刚存进去的数值冲回旧值
+        if (data?.state && mySeq > stateApplied.current) {
+          stateApplied.current = mySeq
+          setSt(data.state)
+        }
         return data
       }, [])
 
@@ -1114,12 +1123,20 @@ window.__ModuleLoader__.load({
       // 会一直停在旧值（真事故：评论上限从 7 调到 10，输入框是 10，上面还写着「上限 7 条已满」）。
       const saveQuietly = async (p) => {
         setSt((prev) => (prev ? { ...prev, ...p } : prev))
+        const mySeq = ++stateSeq.current
         try {
-          await fetch(API, {
+          const res = await fetch(API, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ action: 'save', patch: p }),
           })
+          const data = await res.json().catch(() => null)
+          // 服务端的回包比本地乐观值准（会夹取范围）；但它也可能比另一份 state 旧，所以比号
+          if (data?.state && mySeq > stateApplied.current) {
+            stateApplied.current = mySeq
+            setSt(data.state)
+          }
+          if (data && data.ok === false && data.error) setNote(String(data.error))
         } catch (e) { setNote(String(e.message || e)) }
       }
       const editTyping = (k, v, mapTo) => {
@@ -1278,10 +1295,10 @@ window.__ModuleLoader__.load({
           let out = v
           if (typeof min === 'number') out = Math.max(min, out)
           if (typeof max === 'number') out = Math.min(max, out)
-          if (typeof step === 'number' && step > 0) {
-            out = Math.round(out / step) * step
-            out = Number(out.toFixed(4))
-          }
+          // ⚠️ 不要按 step 取整（以前 `Math.round(out / step) * step`）：
+          //    填 2.35 会被改成 2.4、填 7.2 变成 7.0 —— 用户看到的就是「调完自己跳变」。
+          //    这里只做一次 4 位小数收敛，消掉 0.30000000000000004 这种浮点尾巴。
+          out = Number(out.toFixed(4))
           bumpEdits(k, String(out))
           saveQuietly({ [k]: out }).then(() => {
             pendingClear.current[k] = String(out)
@@ -1765,7 +1782,7 @@ window.__ModuleLoader__.load({
                 mode === 'check-auto'
                   ? h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
                       h('span', { style: { ...css.faint, flex: 1 } }, '每天最多自主发几条'),
-                      numField('commentDailyCap', s.commentDailyCap ?? 3, { min: 0, max: 20, step: 1, width: 60 }),
+                      numField('commentDailyCap', s.commentDailyCap ?? 3, { min: 0, max: 200, step: 1, width: 60 }),
                     )
                   : null,
                 h('span', { style: css.faint },
