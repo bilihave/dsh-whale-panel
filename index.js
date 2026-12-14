@@ -113,6 +113,8 @@ const DEFAULT_STATE = {
   dyDrafts: [],
   /** 抖音看过的作品台账（最多 20 条） */
   dyHistory: [],
+  /** 抖音「看完自动下一条」：默认开（按作品页右侧的抖音推荐列表走） */
+  dyAuto: true,
   /** 动态发布总开关：默认关，必须显式打开 + 每次确认才发（公开内容，风险比评论高） */
   dynamicPublishOn: false,
   /** 上次导出周报素材的目录与摘要 */
@@ -3097,6 +3099,8 @@ export function apply(ctx) {
    * profile 挂在插件 state 目录下 → 扫码一次，之后一直有效；
    * 端口固定 9344（探针工具用 9333，互不打架）。 */
   let dySession = null
+  let dyAdvancing = false
+  let dyLast = { url: '', t: 0 } // 上一拍的进度，用来识别「播完自己从头重放」
   const ensureDy = async () => {
     if (dySession) return dySession
     const { DouyinCdp } = await import(new URL('./douyincdp.js', import.meta.url).href)
@@ -3106,6 +3110,60 @@ export function apply(ctx) {
     })
     return dySession
   }
+
+  /* 抖音「自动往下刷」（1.33.7）。
+   * 为什么要宿主来做：面板关了/切页签时没人驱动它，看完一条就停在最后一帧（主人：「跟断网一样」）。
+   * 怎么翻：抖音的信息流（/?recommend=1）在无头里必弹滑块验证码，所以不碰；
+   *   作品页右侧本来就有 10 条抖音自己的推荐，直接打开其中一条没看过的 —— 实测能播。
+   * 什么时候翻：`video.ended`，或（有循环时）进度贴到片尾。
+   */
+  ctx.effect(() => {
+    const id = setInterval(async () => {
+      try {
+        if (!dySession || !dySession.alive) return
+        const state = await loadState()
+        if (state.paused) return
+        if (state.platform !== 'douyin') return
+        if (state.dyAuto === false) return
+        if (dyAdvancing) return
+        const snap = await dySession.snapshot()
+        const v = snap && snap.video
+        if (!v || !v.d) return
+        // 判「看完了」有三种表现（实测抖音不一定会把 ended 置 true）：
+        //   ① video.ended；② 进度贴到片尾；③ **播完自己从头重放**（上一拍还在后半段，这一拍突然回到 0 附近）。
+        // ③ 是最常见的，光看 ended 会一直漏掉（1.33.7 踩过）。
+        const url = String(snap.url || '')
+        if (dyLast.url !== url) dyLast = { url, t: 0 }
+        const restarted = dyLast.t > v.d * 0.5 && v.t < 3
+        const atEnd = v.ended || (v.t >= v.d - 0.35 && !v.paused) || restarted
+        dyLast.t = v.t
+        if (!atEnd) return
+        log('info', `抖音：片尾（t=${v.t}/${v.d} ended=${v.ended} restarted=${restarted}）→ 翻下一条`)
+        dyAdvancing = true
+        try {
+          const r = await dySession.nextByRecommend()
+          log('info', `抖音翻页结果：moved=${r && r.moved} err=${(r && r.error) || ''} title=${String(r && r.after && r.after.title || '').slice(0, 20)}`)
+          if (r.moved) {
+            state.dy = {
+              awemeId: String(r.after?.url || '').match(/\/video\/(\d+)/)?.[1] || '',
+              url: r.after?.url || '',
+              title: r.after?.title || '', author: r.after?.author || '', at: Date.now(),
+            }
+            recordDy(state, r.after, r.after?.url || '')
+            await saveState(state)
+            log('ok', `抖音看完，自动下一条：${String(r.after?.title || '').slice(0, 22)}（记录 ${(state.dyHistory || []).length} 条）`)
+          } else if (r.error) {
+            log('warn', `抖音自动下一条没成：${r.error}`)
+          }
+        } catch (e) {
+          log('err', `抖音自动下一条异常：${e && e.message || e}`)
+        } finally {
+          dyAdvancing = false
+        }
+      } catch {} // 读取/判定这一层出错不记（下一拍会重试）
+    }, 1500)
+    return () => clearInterval(id)
+  })
 
   const handler = async (req, res) => {
     try {
@@ -3834,6 +3892,20 @@ export function apply(ctx) {
             try { await dy.cdp.send('Network.clearBrowserCookies') } catch {}
             try { await dy.cdp.send('Page.reload') } catch {}
             return sendJson(res, 200, { ok: true })
+          }
+          if (sub === 'next') {
+            // 手动点「下一条」：按作品页右侧的推荐列表走（跟自动那套同一个方法）
+            const r = await dy.nextByRecommend()
+            if (r.moved) {
+              recordDy(state, r.after, r.after?.url || '')
+              await saveState(state)
+            }
+            return sendJson(res, 200, { ok: r.moved, error: r.error || '', snap: r.after || null })
+          }
+          if (sub === 'auto') {
+            state.dyAuto = body.on !== false
+            await saveState(state)
+            return sendJson(res, 200, { ok: true, dyAuto: state.dyAuto, state: publicView(state) })
           }
           if (sub === 'cast') {
             await dy.cast(body.on !== false)

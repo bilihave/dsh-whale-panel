@@ -518,6 +518,12 @@ window.__ModuleLoader__.load({
             alive
               ? h('button', { style: css.btn, onClick: stopAll, disabled: busy === 'stop' }, '关掉浏览器')
               : null,
+            alive
+              ? h('button', {
+                  style: css.btn, disabled: busy === 'next',
+                  onClick: async () => { setBusy('next'); await req('dy.next'); setBusy('') },
+                }, busy === 'next' ? '翻下一条…' : '下一条')
+              : null,
             // 还没有作品页就别让点「扫码登录」——登录框只会在作品页里弹出来（1.33.2）
             !v
               ? h('button', {
@@ -537,6 +543,18 @@ window.__ModuleLoader__.load({
                   }, '退登')
                 : h('button', { style: css.btnOn, onClick: doLogin, disabled: busy === 'login' },
                     busy === 'login' ? '取二维码…' : '扫码登录'),
+          ),
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
+            h('span', { style: { ...css.meta, flex: 1 } }, '看完自动下一条（按抖音右侧的推荐列表走）'),
+            h(Switch, {
+              on: st?.dyAuto !== false,
+              C,
+              title: '看完自动下一条',
+              onChange: async () => {
+                await req('dy.auto', { on: !(st?.dyAuto !== false) })
+                call('state').catch(() => {})
+              },
+            }),
           ),
           qr
             ? h('div', { style: { ...css.qr, background: '#fff', borderRadius: 12 } },

@@ -145,6 +145,8 @@ const JS_SNAPSHOT = `(() => {
       t: Number((v.currentTime || 0).toFixed(2)),
       d: Number.isFinite(v.duration) ? Number(v.duration.toFixed(1)) : 0,
       paused: !!v.paused,
+      ended: !!v.ended,
+      loop: !!v.loop,
       rs: v.readyState,
       w: v.videoWidth,
       h: v.videoHeight,
@@ -156,6 +158,21 @@ const JS_SNAPSHOT = `(() => {
     bodyLen: body.length,
     text: body.replace(/\\s+/g, ' ').slice(0, 500),
   }
+})()`
+
+/* 作品页右侧的推荐视频链接（带尺寸过滤，避开导航里的 icon 链接） */
+const JS_RECOMMEND_LINKS = `(() => {
+  const seen = new Set()
+  const out = []
+  for (const a of document.querySelectorAll('a[href*="/video/"]')) {
+    const m = /\\/video\\/(\\d{15,22})/.exec(a.getAttribute('href') || '')
+    if (!m || seen.has(m[1])) continue
+    const r = a.getBoundingClientRect()
+    if (r.width < 40 || r.height < 40) continue
+    seen.add(m[1])
+    out.push({ id: m[1], w: Math.round(r.width), y: Math.round(r.y) })
+  }
+  return { list: out.slice(0, 12) }
 })()`
 
 /* 用真实鼠标事件点（el.click() 打不开抖音的登录框：它挂了 isTrusted 的事件） */
@@ -349,13 +366,17 @@ export class DouyinCdp {
     const usable = (s) => Boolean(s && s.video && s.video.rs > 0 && s.video.w > 0)
     const until = Date.now() + 25000
     let snap = null
+    let good = null
     while (Date.now() < until) {
       await sleep(600)
       snap = await this.cdp.eval(JS_SNAPSHOT)
-      if (usable(snap)) break
+      if (usable(snap)) { good = snap; break }
       if (snap && (snap.captcha || snap.is404)) break
     }
-    const finalSnap = await this.snapshot()
+    // ⚠️ 抖音作品页会自己再跳一次（推荐/重定向）：循环里已经看到可用的播放器之后，
+    //    再取一次快照可能正好撞在跳转中途、拿到一个 0×0 的壳，于是「明明能播却报错」。
+    //    所以以循环里那份好的快照为准。
+    const finalSnap = good || await this.snapshot()
     if (!usable(finalSnap)) {
       if (finalSnap && finalSnap.is404) {
         return { awemeId, url, snap: finalSnap, error: '这条作品打不开（抖音返回 404）：可能被删了，或者链接不对' }
@@ -417,6 +438,114 @@ export class DouyinCdp {
       return true
     })()`)
     return this.snapshot()
+  }
+
+  /** 发真实键盘事件（抖音信息流靠键盘 ↓ 翻下一条，document 上的 handler 认 isTrusted） */
+  async key(name) {
+    if (!this.cdp) return
+    const MAP = {
+      ArrowDown: { code: 'ArrowDown', vk: 40, keyCode: 40 },
+      ArrowUp: { code: 'ArrowUp', vk: 38, keyCode: 38 },
+      Space: { code: 'Space', vk: 32, keyCode: 32 },
+    }
+    const k = MAP[name] || MAP.ArrowDown
+    const base = { key: name === 'Space' ? ' ' : name, code: k.code, windowsVirtualKeyCode: k.vk, nativeVirtualKeyCode: k.vk }
+    await this.cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', ...base })
+    await sleep(60)
+    await this.cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...base })
+  }
+
+  /** 滚一下（有些信息流不认键盘，只认滚轮/滚动） */
+  async wheelNext() {
+    if (!this.cdp) return
+    const p = await this.cdp.eval(`(() => ({ x: Math.round(innerWidth / 2), y: Math.round(innerHeight / 2) }))()`)
+    await this.cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseWheel', x: p.x, y: p.y, deltaX: 0, deltaY: 900, pointerType: 'mouse',
+    })
+  }
+
+  /**
+   * 下一条：按作品页右侧的「推荐视频」列表往下走。
+   * 为什么不用信息流：`/?recommend=1` 在无头里必弹滑块验证码，`/jingxuan` 是落地页没有播放器；
+   * 只有 `/video/<id>` 是干净的 —— 而它右侧本来就有 10 条抖音自己的推荐（实测能直接打开并播放）。
+   */
+  async nextByRecommend() {
+    if (!this.cdp) return { moved: false }
+    const before = await this.snapshot()
+    const curId = (String(before?.url || '').match(/\/video\/(\d{15,22})/) || [])[1] || ''
+    // 推荐列表是异步渲染的：刚跳完新页面时右侧可能还是空的，等一下再取
+    let links = null
+    for (let i = 0; i < 10; i += 1) {
+      links = await this.cdp.eval(JS_RECOMMEND_LINKS)
+      if (links && links.list && links.list.length) break
+      await sleep(800)
+    }
+    const list = (links && links.list) || []
+    if (!list.length) return { moved: false, error: '这页右侧没找到推荐视频' }
+    if (!this.seenIds) this.seenIds = new Set()
+    this.seenIds.add(curId)
+    // 优先没看过的；都看过了就退而取第一条（列表会滚动更新）
+    const next = list.find((x) => x.id !== curId && !this.seenIds.has(x.id)) || list.find((x) => x.id !== curId) || list[0]
+    if (!next) return { moved: false, error: '没有可用的下一条' }
+    const r = await this.open(`https://www.douyin.com/video/${next.id}`)
+    if (r.error) return { moved: false, error: r.error, snap: r.snap }
+    this.seenIds.add(next.id)
+    return { moved: true, before, after: r.snap, id: next.id }
+  }
+
+  async openFeed() {
+    await this.ensure()
+    // 信息流（精选页）：真实抖音打开后就是这样一条接一条地刷
+    const url = 'https://www.douyin.com/jingxuan'
+    this.lastUrl = url
+    await this.cdp.send('Page.navigate', { url })
+    const until = Date.now() + 25000
+    let snap = null
+    while (Date.now() < until) {
+      await sleep(600)
+      snap = await this.cdp.eval(JS_SNAPSHOT)
+      if (snap && snap.video && snap.video.rs > 0 && snap.video.w > 0) break
+      if (snap && (snap.captcha || snap.is404)) break
+    }
+    const finalSnap = await this.snapshot()
+    const usable = Boolean(finalSnap && finalSnap.video && finalSnap.video.rs > 0 && finalSnap.video.w > 0)
+    if (!usable) {
+      return {
+        url, snap: finalSnap,
+        error: finalSnap && finalSnap.captcha
+          ? '精选页被人机验证拦住了，先打开一条作品再试'
+          : '精选页没跑起来播放器',
+      }
+    }
+    try { await this.cdp.eval(`(() => { const v = document.querySelector('video'); if (v && v.paused) { v.muted = false; v.play().catch(()=>{}) } return true })()`) } catch {}
+    return { url, snap: finalSnap, error: '' }
+  }
+
+  /**
+   * 下一条：先按 ↓（抖音信息流的键），没动静再滚一下。
+   * 返回 { moved, before, after }
+   */
+  async next() {
+    if (!this.cdp) return null
+    const before = await this.snapshot()
+    const key = (s) => (s ? `${s.url}|${s.title}|${s.video?.d || 0}` : '')
+    const beforeKey = key(before)
+
+    for (const how of ['key', 'wheel']) {
+      if (how === 'key') await this.key('ArrowDown')
+      else await this.wheelNext()
+      const until = Date.now() + 6000
+      while (Date.now() < until) {
+        await sleep(400)
+        const now = await this.snapshot()
+        if (now && now.video && now.video.rs > 0 && key(now) !== beforeKey) {
+          // 新视频开始播了
+          try { await this.cdp.eval(`(() => { const v = document.querySelector('video'); if (v && v.paused) v.play().catch(()=>{}) ; return true })()`) } catch {}
+          return { moved: true, how, before, after: now }
+        }
+      }
+    }
+    return { moved: false, before, after: await this.snapshot() }
   }
 
   async loginQr() {
