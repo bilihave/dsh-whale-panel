@@ -161,6 +161,9 @@ const JS_SNAPSHOT = `(() => {
     captcha: /请完成下列验证|验证码中间页/.test(body + title),
     // 抖音 404 页：「这个不活了」+ 一只躺着的鲸；没有播放器且页面很短
     is404: !v && (/这个不活了/.test(body) || (/404/.test(body) && body.length < 2000)),
+    // 内嵌浏览器的网络错误页（最常见：系统代理指向 Clash 但 Clash 没开 → 代理服务器拒绝连接）
+    netError: String(location.href).startsWith('chrome-error://') ||
+      /你尚未连接|代理服务器拒绝连接|代理服务器不可用|ERR_PROXY_CONNECTION_FAILED|ERR_INTERNET_DISCONNECTED|ERR_NAME_NOT_RESOLVED|ERR_CONNECTION_REFUSED/.test(body),
     bodyLen: body.length,
     text: body.replace(/\\s+/g, ' ').slice(0, 500),
   }
@@ -288,6 +291,10 @@ export class DouyinCdp {
           // 但 Page.enable / Runtime.evaluate 一直不返回（30s 超时）→ 扫码弹不出。
           // 专用 profile 只访问抖音，这里关掉渲染进程沙箱换稳定。
           '--no-sandbox',
+          // 2026-12-14 实测：系统代理开着（Clash 127.0.0.1:7897）但 Clash 没运行时，
+          // Edge 整页变成「代理服务器拒绝连接 / 你尚未连接」→ 面板显示"无网"。
+          // 抖音/B站 国内直连就够，这只浏览器固定不走系统代理，不再被 Clash 开关连累。
+          '--no-proxy-server',
           `--remote-debugging-port=${this.port}`,
           `--user-data-dir=${this.profile}`,
           '--no-first-run', '--no-default-browser-check',
@@ -427,7 +434,7 @@ export class DouyinCdp {
       await sleep(600)
       snap = await this.cdp.eval(JS_SNAPSHOT)
       if (usable(snap)) { good = snap; break }
-      if (snap && (snap.captcha || snap.is404)) break
+      if (snap && (snap.captcha || snap.is404 || snap.netError)) break
     }
     // ⚠️ 抖音作品页会自己再跳一次（推荐/重定向）：循环里已经看到可用的播放器之后，
     //    再取一次快照可能正好撞在跳转中途、拿到一个 0×0 的壳，于是「明明能播却报错」。
@@ -439,6 +446,12 @@ export class DouyinCdp {
       }
       if (finalSnap && finalSnap.captcha) {
         return { awemeId, url, snap: finalSnap, error: '被抖音的人机验证拦住了，换一条作品再试' }
+      }
+      if (finalSnap && finalSnap.netError) {
+        return {
+          awemeId, url, snap: finalSnap,
+          error: '内嵌浏览器连不上网：系统代理开着但代理没在运行（把 Clash 打开，或到 Windows 设置里关掉系统代理）',
+        }
       }
       return {
         awemeId, url, snap: finalSnap,
@@ -577,7 +590,7 @@ export class DouyinCdp {
       await sleep(600)
       snap = await this.cdp.eval(JS_SNAPSHOT)
       if (snap && snap.video && snap.video.rs > 0 && snap.video.w > 0) break
-      if (snap && (snap.captcha || snap.is404)) break
+      if (snap && (snap.captcha || snap.is404 || snap.netError)) break
     }
     const finalSnap = await this.snapshot()
     const usable = Boolean(finalSnap && finalSnap.video && finalSnap.video.rs > 0 && finalSnap.video.w > 0)
