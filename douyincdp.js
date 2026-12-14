@@ -164,6 +164,8 @@ const JS_SNAPSHOT = `(() => {
     // 内嵌浏览器的网络错误页（最常见：系统代理指向 Clash 但 Clash 没开 → 代理服务器拒绝连接）
     netError: String(location.href).startsWith('chrome-error://') ||
       /你尚未连接|代理服务器拒绝连接|代理服务器不可用|ERR_PROXY_CONNECTION_FAILED|ERR_INTERNET_DISCONNECTED|ERR_NAME_NOT_RESOLVED|ERR_CONNECTION_REFUSED/.test(body),
+    // 抖音「身份验证」（为了保障账号安全 / 获取验证码 / 确认为本人操作）：必须在可见窗口里由人手点
+    verify: /身份验证/.test(body + title) && /为了保障账号安全|确认为您本人操作|获取验证码|短信验证|安全验证/.test(body),
     bodyLen: body.length,
     text: body.replace(/\\s+/g, ' ').slice(0, 500),
   }
@@ -251,9 +253,11 @@ function parseAwemeId(text) {
 }
 
 export class DouyinCdp {
-  constructor({ profile, port = 9344 } = {}) {
+  constructor({ profile, port = 9344, headed = false } = {}) {
     this.profile = profile
     this.port = port
+    // true = 显示浏览器窗口（抖音「身份验证」要人手点，无头没法操作）；默认无头
+    this.headed = Boolean(headed)
     this.cdp = null
     this.pageId = ''
     this.version = ''
@@ -286,7 +290,8 @@ export class DouyinCdp {
         if (ver) return ver
         await fs.mkdir(this.profile, { recursive: true })
         const argv = [
-          '--headless=new', '--disable-gpu', '--mute-audio',
+          // headed = 显示窗口（抖音「身份验证」需要人手点）；默认无头
+          ...(this.headed ? [] : ['--headless=new', '--disable-gpu', '--mute-audio']),
           // 2026-12-14 实测：这只 Edge（159）不加 --no-sandbox 时，WS 连上了
           // 但 Page.enable / Runtime.evaluate 一直不返回（30s 超时）→ 扫码弹不出。
           // 专用 profile 只访问抖音，这里关掉渲染进程沙箱换稳定。

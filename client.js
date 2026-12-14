@@ -432,6 +432,20 @@ window.__ModuleLoader__.load({
         else if (d && d.alreadyLoggedIn) { setQr(''); setLoggedIn(true); setNote('抖音已经登录了') }
       }
 
+      // 抖音「身份验证 / 短信验证」要人手点，无头窗口没法操作 → 临时切有窗口模式
+      const showWindow = async () => {
+        const on = !st?.dyVisible
+        setBusy('window')
+        const d = await req('dy.visible', { on })
+        setBusy('')
+        if (d && d.ok) {
+          setNote(on
+            ? '浏览器窗口已显示：在里面完成验证/扫码，然后点「隐藏窗口」'
+            : '已切回无头模式')
+          call('state').catch(() => {})
+        }
+      }
+
       const writeComment = async () => {
         setBusy('cmt'); setNote('正在看这几帧…')
         const d = await req('dy.comment', { frames: 3, title: snap?.title || '' })
@@ -512,10 +526,21 @@ window.__ModuleLoader__.load({
               : h('button', { style: css.btnOn, disabled: busy === 'login', onClick: doLogin },
                   busy === 'login' ? '取二维码…' : '扫码登录'),
           ),
-          h('div', { style: css.faint },
-            alive
-              ? `${snap?.title ? String(snap.title).slice(0, 20) : '已启动'} · ${loggedIn ? '已登录' : '未登录'}`
-              : '点「开始刷」，看不见的浏览器自己起来；画面直接进下面这张图。'),
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
+            h('div', { style: { ...css.faint, flex: 1 } },
+              alive
+                ? `${snap?.title ? String(snap.title).slice(0, 20) : '已启动'} · ${loggedIn ? '已登录' : '未登录'}`
+                : '点「开始刷」，看不见的浏览器自己起来；画面直接进下面这张图。'),
+            h('button', {
+              style: { ...(st?.dyVisible ? css.btnOn : css.btn), fontSize: 10.5, padding: '3px 8px' },
+              disabled: busy === 'window', onClick: showWindow,
+              title: '抖音弹「身份验证 / 短信验证」时，把浏览器窗口显示出来自己点；验证完再隐藏',
+            }, busy === 'window' ? '切换中…' : (st?.dyVisible ? '隐藏窗口' : '显示窗口')),
+          ),
+          snap?.verify
+            ? h('div', { style: { ...css.meta, color: AMBER } },
+                '抖音要求身份验证：点「显示窗口」，在弹出来的浏览器里按提示完成，然后点「隐藏窗口」。')
+            : null,
           // 想指定某条作品时才用这里（可选）
           h('div', { style: { display: 'flex', gap: 6 } },
             h('input', {

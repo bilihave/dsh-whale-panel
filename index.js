@@ -115,6 +115,8 @@ const DEFAULT_STATE = {
   dyHistory: [],
   /** 抖音「看完自动下一条」：默认开（按作品页右侧的抖音推荐列表走） */
   dyAuto: true,
+  /** 抖音浏览器显示窗口：默认无头；遇到抖音「身份验证」时手动切成有窗口，用户自己点 */
+  dyVisible: false,
   /** 动态发布总开关：默认关，必须显式打开 + 每次确认才发（公开内容，风险比评论高） */
   dynamicPublishOn: false,
   /** 上次导出周报素材的目录与摘要 */
@@ -3107,6 +3109,7 @@ export function apply(ctx) {
     dySession = new DouyinCdp({
       profile: path.join(stateDir(), 'dy-profile'),
       port: Number(process.env.WHALE_DY_PORT) || 9344,
+      headed: Boolean(state.dyVisible),
     })
     return dySession
   }
@@ -3127,6 +3130,8 @@ export function apply(ctx) {
         if (state.dyAuto === false) return
         if (dyAdvancing) return
         const snap = await dySession.snapshot()
+        // 抖音弹「身份验证」时别翻页：等用户到窗口里验证完
+        if (snap && snap.verify) return
         const v = snap && snap.video
         if (!v || !v.d) return
         // 判「看完了」有三种表现（实测抖音不一定会把 ended 置 true）：
@@ -3947,6 +3952,30 @@ export function apply(ctx) {
             state.dyAuto = body.on !== false
             await saveState(state)
             return sendJson(res, 200, { ok: true, dyAuto: state.dyAuto, state: publicView(state) })
+          }
+          if (sub === 'visible') {
+            // 抖音弹「身份验证 / 短信验证」时，无头窗口没法点 → 临时把专用浏览器显示出来，
+            // 用户在窗口里完成验证（或扫码）后再点「隐藏窗口」切回无头。
+            const on = body.on !== false
+            if (Boolean(state.dyVisible) !== on) {
+              let cur = ''
+              const wasAlive = Boolean(dySession && dySession.alive)
+              if (wasAlive) { try { cur = String((await dySession.snapshot())?.url || '') } catch {} }
+              if (dySession) await dySession.shutdown().catch(() => {})
+              dySession = null
+              state.dyVisible = on
+              await saveState(state)
+              if (wasAlive) {
+                await new Promise((r) => setTimeout(r, 1200)) // 等旧浏览器彻底退出，profile 才不会被占
+                try {
+                  const next = await ensureDy()
+                  await next.ensure()
+                  if (/^https?:\/\//.test(cur)) await next.cdp.send('Page.navigate', { url: cur })
+                } catch (e) { log('warn', `切换抖音浏览器窗口失败：${e?.message || e}`) }
+              }
+              log('info', on ? '抖音浏览器：已显示窗口（验证/扫码完成后点「隐藏窗口」）' : '抖音浏览器：已切回无头')
+            }
+            return sendJson(res, 200, { ok: true, dyVisible: Boolean(state.dyVisible), state: publicView(state) })
           }
           if (sub === 'cast') {
             await dy.cast(body.on !== false)
