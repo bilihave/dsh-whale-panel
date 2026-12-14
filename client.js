@@ -401,8 +401,10 @@ window.__ModuleLoader__.load({
       // 注意要等「身份验证」也过了（snap.verify 消失）才收窗口，否则验证码页面被一起关掉。
       useEffect(() => {
         if (off) return undefined
-        if (!st?.dyVisible || !autoShown.current) return undefined
+        if (!st?.dyVisible) return undefined
         const id = setInterval(async () => {
+          // 只自动隐藏「扫码时自动弹出的窗口」；手动点开的窗口由用户自己收。
+          if (!autoShown.current) return
           const d = await call('dy.status').catch(() => null)
           if (!d || !d.alive) return
           if (d.loggedIn && !d.snap?.verify) {
