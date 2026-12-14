@@ -332,6 +332,8 @@ window.__ModuleLoader__.load({
       const seq = useRef(0)
       const tick = useRef(0)
       const aliveRef = useRef(false)
+      // 「扫码时自动弹出的窗口」：登录成功后自动隐藏（手动点「显示窗口」的不算）
+      const autoShown = useRef(false)
 
       useEffect(() => { lsSet(KEYS.dyTab, tab) }, [tab])
 
@@ -395,6 +397,24 @@ window.__ModuleLoader__.load({
         return () => clearInterval(id)
       }, [qr, call])
 
+      // 扫码时自动弹出的浏览器窗口：登录成功后自动隐藏。
+      // 注意要等「身份验证」也过了（snap.verify 消失）才收窗口，否则验证码页面被一起关掉。
+      useEffect(() => {
+        if (off) return undefined
+        if (!st?.dyVisible || !autoShown.current) return undefined
+        const id = setInterval(async () => {
+          const d = await call('dy.status').catch(() => null)
+          if (!d || !d.alive) return
+          if (d.loggedIn && !d.snap?.verify) {
+            autoShown.current = false
+            await call('dy.visible', { on: false }).catch(() => {})
+            setNote('登录成功 · 窗口已自动隐藏')
+            call('state').catch(() => {})
+          }
+        }, 2500)
+        return () => clearInterval(id)
+      }, [off, st?.dyVisible, call])
+
       const openVideo = async () => {
         const input = url.trim()
         if (!input) { setNote('先粘一个抖音链接'); return }
@@ -425,11 +445,24 @@ window.__ModuleLoader__.load({
 
       const doLogin = async () => {
         setBusy('login'); setNote('')
+        // 扫码后抖音常要再弹一次「身份验证 / 短信验证」，无头窗口点不了 —— 所以扫码就直接
+        // 唤醒浏览器窗口，登录（含验证）成功后由上面的 watcher 自动隐藏。
+        autoShown.current = true
+        if (!st?.dyVisible) {
+          const v = await req('dy.visible', { on: true })
+          if (v && v.ok) setNote('已弹出浏览器窗口：扫码/验证完成后会自动隐藏')
+        }
         const d = await req('dy.login')
         setBusy('')
-        if (d && d.ok && d.qr) { setQr(d.qr); setNote('用抖音 App 扫一下（约 2 分钟有效）') }
+        if (d && d.ok && d.qr) { setQr(d.qr); setNote('已弹出浏览器窗口：扫码/验证完成后会自动隐藏') }
         // 后端发现其实已经登录了：别再挂着「扫码登录」按钮，切成「退登」。
-        else if (d && d.alreadyLoggedIn) { setQr(''); setLoggedIn(true); setNote('抖音已经登录了') }
+        else if (d && d.alreadyLoggedIn) {
+          setQr(''); setLoggedIn(true)
+          autoShown.current = false
+          await call('dy.visible', { on: false }).catch(() => {})
+          call('state').catch(() => {})
+          setNote('抖音已经登录了 · 窗口已自动隐藏')
+        }
       }
 
       // 抖音「身份验证 / 短信验证」要人手点，无头窗口没法操作 → 临时切有窗口模式
