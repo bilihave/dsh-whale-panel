@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.33.14 — 2026-12-14
+
+**修 1.33.13 的 `ensureDy` 引用错变量（`state is not defined`）**
+
+1.33.13 里为了按 `state.dyVisible` 决定有头/无头，在 `ensureDy()` 里写了 `state.dyVisible` —— 但 `ensureDy`
+定义在插件作用域，外层 handler 的 `state` 在这里不存在，于是 `dy.*` 全部报 `state is not defined`。
+
+- 修法：`ensureDy()` 里自己 `const st = await loadState()`，再 `headed: Boolean(st.dyVisible)`。
+- 实测（宿主 harness，独立 profile / 端口 9345）：
+  - `dy.start` → `dy.visible {on:true}` → `ok=true, dyVisible=true, alive=true`；
+  - `dy.visible {on:false}` → `ok=true, dyVisible=false, alive=true`；`dy.stop` → `alive=false`。
+
+### 需要
+
+**重启 DSH**（同时刷新页面）后「显示窗口」才会真正生效；1.33.13 已被 1.33.14 取代，npm 只 approve 1.33.14。
+
+---
+
 ## 1.33.13 — 2026-12-14
 
 **抖音弹「身份验证」：无头窗口没法点 → 加「显示窗口」**

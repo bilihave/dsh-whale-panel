@@ -3106,10 +3106,12 @@ export function apply(ctx) {
   const ensureDy = async () => {
     if (dySession) return dySession
     const { DouyinCdp } = await import(new URL('./douyincdp.js', import.meta.url).href)
+    // ⚠️ 这里没有外层 handler 的 state 变量：headed 要自己 loadState（1.33.13 第一版写了 state.dyVisible → ReferenceError）
+    const st = await loadState()
     dySession = new DouyinCdp({
       profile: path.join(stateDir(), 'dy-profile'),
       port: Number(process.env.WHALE_DY_PORT) || 9344,
-      headed: Boolean(state.dyVisible),
+      headed: Boolean(st.dyVisible),
     })
     return dySession
   }
