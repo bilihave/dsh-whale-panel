@@ -17,7 +17,8 @@
 > 记录页一眼能看出「哪条是它看的」。
 > **它不越界发言**：政治 / 政府政策 / 前沿科学三类话题，写死三层闸门，一律不评价。
 
-当前版本：**1.32.1** · 许可证：MIT · 宿主：DeepSeek Harness 0.2.x
+当前版本：**1.33.23** · 许可证：MIT · 宿主：DeepSeek Harness 0.2.x
+> 版本号以 [GitHub Releases](https://github.com/bilihave/dsh-whale-panel/releases) 为准；npm 发布可能滞后，旧 tag 页面的 README 只是历史快照。
 
 **三句话看懂它：**
 
