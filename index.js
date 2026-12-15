@@ -3102,22 +3102,39 @@ export function apply(ctx) {
    * 端口固定 9344（探针工具用 9333，互不打架）。 */
   let dySession = null
   let dyAdvancing = false
+  let dyLoggingIn = 0   // 正在扫码/取二维码：自动翻页先让路，别把登录框翻走
   let dyLast = { url: '', t: 0 } // 上一拍的进度，用来识别「播完自己从头重放」
   // v1.33.17：从 feed/热榜只读接口拉来的候选（内存里，不落盘）；dySeen 记住本轮点开过的 id
   let dyQueue = { at: 0, items: [], total: 0, meta: [], dropped: null }
   let dyQueueBusy = false
   const dySeen = new Set()
   const ensureDy = async () => {
-    if (dySession) return dySession
-    const { DouyinCdp } = await import(new URL('./douyincdp.js', import.meta.url).href)
     // ⚠️ 这里没有外层 handler 的 state 变量：headed 要自己 loadState（1.33.13 第一版写了 state.dyVisible → ReferenceError）
     const st = await loadState()
+    const wantHeaded = Boolean(st.dyVisible)
+    if (dySession) {
+      if (dySession.headed === wantHeaded) return dySession
+      // 1.33.19：会话对象保留的 headed 跟当前设置不一致 → 重建。
+      // （以前只在 dy.visible 里重建；登录流程直接改 flag 时会拿旧对象继续跑无头，窗口就出不来）
+      if (dySession.alive) await dySession.shutdown().catch(() => {})
+      dySession = null
+    }
+    const { DouyinCdp } = await import(new URL('./douyincdp.js', import.meta.url).href)
     dySession = new DouyinCdp({
       profile: path.join(stateDir(), 'dy-profile'),
       port: Number(process.env.WHALE_DY_PORT) || 9344,
-      headed: Boolean(st.dyVisible),
+      headed: wantHeaded,
     })
     return dySession
+  }
+  // 浏览器没开时也能回答「到底登没登」：读 profile 的 cookie 库（1.33.19）
+  let dyPersistedCache = { at: 0, value: null }
+  const dyPersistedLogin = async () => {
+    if (dyPersistedCache.value && Date.now() - dyPersistedCache.at < 1500) return dyPersistedCache.value
+    const { profileLoginState } = await import(new URL('./douyincdp.js', import.meta.url).href)
+    const v = await profileLoginState(path.join(stateDir(), 'dy-profile'))
+    dyPersistedCache = { at: Date.now(), value: v }
+    return v
   }
 
   /* ---- 抖音候选队列（v1.33.17，借鉴 dsh-douyin-scroll 的选片思路） ----
@@ -3244,6 +3261,7 @@ export function apply(ctx) {
   ctx.effect(() => {
     const id = setInterval(async () => {
       try {
+        if (dyLoggingIn) return
         if (!dySession || !dySession.alive) return
         const state = await loadState()
         if (state.paused) return
@@ -4033,7 +4051,9 @@ export function apply(ctx) {
           }
           if (sub === 'status') {
             const snap = dy.alive ? await dy.snapshot() : null
-            const ls = dy.alive ? await dy.loginState() : { loggedIn: false }
+            // 浏览器没开也照样能知道登录态（1.33.19）：否则面板一直显示「未登录 / 扫码登录」，
+            // 用户一点就变成「开窗→发现已登录→立刻hide」的闪退。
+            const ls = dy.alive ? await dy.loginState() : await dyPersistedLogin()
             const curId = (String(snap?.url || '').match(/\/video\/(\d{15,22})/) || [])[1] || ''
             const stats = curId && String(state.dy?.awemeId || '') === curId ? (state.dy.stats || null) : null
             return sendJson(res, 200, {
@@ -4058,14 +4078,73 @@ export function apply(ctx) {
           if (sub === 'login') {
             // 扫码登录也不要求先打开作品：没作品页就自己找起点把登录框带出来
             dy.seedId = seedOf(state)
-            return sendJson(res, 200, await dy.loginQr())
+            // 1.33.19：登录口自己负责「切成有窗口」，前端不再先调 dy.visible 再调这里
+            //（两个请求连发会互相抢浏览器重启，表现就是第一次点扫码窗口闪一下）。
+            // 而且**先查登录态再开窗**：已经登着就直接告诉界面，绝不「开窗→发现已登录→立刻关」。
+            const prevVisible = Boolean(state.dyVisible)
+            const pre = dy.alive ? await dy.loginState() : await dyPersistedLogin()
+            if (pre && pre.loggedIn) {
+              return sendJson(res, 200, {
+                ok: false, alreadyLoggedIn: true,
+                error: '抖音已经登录了（要换号先点「退登」再扫）',
+                dyVisible: prevVisible, state: publicView(state),
+              })
+            }
+            if (!state.dyVisible) {
+              state.dyVisible = true
+              await saveState(state)
+            }
+            let cur = ''
+            const wasAlive = Boolean(dySession && dySession.alive)
+            if (wasAlive) { try { cur = String((await dySession.snapshot())?.url || '') } catch {} }
+            if (dySession && (dySession.alive || dySession.headed !== true)) {
+              if (dySession.alive) await dySession.shutdown().catch(() => {})
+              dySession = null
+            }
+            let win = dy
+            let out = null
+            let openErr = ''
+            // 扫码/取二维码期间先别让「看完自动下一条」翻页：翻页会把刚弹出的登录框带走
+            dyLoggingIn += 1
+            try {
+              const next = await ensureDy()
+              win = next
+              await next.ensure()
+              if (/^https?:\/\//.test(cur)) await next.cdp.send('Page.navigate', { url: cur })
+              out = await win.loginQr()
+            } catch (e) {
+              openErr = e?.message || String(e)
+              log('warn', `抖音登录：打开窗口/取二维码失败：${openErr}`)
+            } finally {
+              dyLoggingIn -= 1
+            }
+            // 失败且窗口没起来 → 退回原来的窗口设置，别留一个「窗口已显示」的假状态。
+            // 窗口已经起来（哪怕取码失败）就保持 true，用户能看见窗、能手动关。
+            if (openErr && !(dySession && dySession.alive)) {
+              state.dyVisible = prevVisible
+              await saveState(state)
+            }
+            if (openErr) {
+              return sendJson(res, 200, {
+                ok: false, error: '打开有窗口的抖音失败：' + openErr,
+                dyVisible: Boolean(state.dyVisible), state: publicView(state),
+              })
+            }
+            return sendJson(res, 200, {
+              ...(out || { ok: false, error: '没拿到二维码' }),
+              dyVisible: Boolean(state.dyVisible), state: publicView(state),
+            })
           }
           if (sub === 'loginState') {
-            return sendJson(res, 200, await dy.loginState())
+            return sendJson(res, 200, dy.alive ? await dy.loginState() : await dyPersistedLogin())
           }
           if (sub === 'logout') {
+            // 浏览器没开时也真的退登（1.33.19）：以前 cdp 为空，两下都空过，
+            // 面板改成「关着也能看到已登录」后，这里必须真清掉 cookie，否则退登点了个寂寞。
+            try { if (!dy.alive) await dy.ensure() } catch (e) { log('warn', `退登：拉起浏览器失败：${e?.message || e}`) }
             try { await dy.cdp.send('Network.clearBrowserCookies') } catch {}
             try { await dy.cdp.send('Page.reload') } catch {}
+            dyPersistedCache = { at: 0, value: null }
             return sendJson(res, 200, { ok: true })
           }
           if (sub === 'next') {
@@ -4085,6 +4164,7 @@ export function apply(ctx) {
             // 抖音弹「身份验证 / 短信验证」时，无头窗口没法点 → 临时把专用浏览器显示出来，
             // 用户在窗口里完成验证（或扫码）后再点「隐藏窗口」切回无头。
             const on = body.on !== false
+            const why = String(body.why || '').slice(0, 20)
             if (Boolean(state.dyVisible) !== on) {
               let cur = ''
               const wasAlive = Boolean(dySession && dySession.alive)
@@ -4093,15 +4173,16 @@ export function apply(ctx) {
               dySession = null
               state.dyVisible = on
               await saveState(state)
-              if (wasAlive) {
-                await new Promise((r) => setTimeout(r, 1200)) // 等旧浏览器彻底退出，profile 才不会被占
+              // on 时就算浏览器没开也要真把窗口拉起来（不然「显示窗口」点了没反应）；
+              // off 时只有本来活着才需要重启回无头。
+              if (wasAlive || on) {
                 try {
                   const next = await ensureDy()
                   await next.ensure()
                   if (/^https?:\/\//.test(cur)) await next.cdp.send('Page.navigate', { url: cur })
                 } catch (e) { log('warn', `切换抖音浏览器窗口失败：${e?.message || e}`) }
               }
-              log('info', on ? '抖音浏览器：已显示窗口（验证/扫码完成后点「隐藏窗口」）' : '抖音浏览器：已切回无头')
+              log('info', (on ? '抖音浏览器：已显示窗口（验证/扫码完成后点「隐藏窗口」）' : '抖音浏览器：已切回无头') + (why ? ` [${why}]` : ''))
             }
             return sendJson(res, 200, { ok: true, dyVisible: Boolean(state.dyVisible), state: publicView(state) })
           }

@@ -339,6 +339,9 @@ window.__ModuleLoader__.load({
       const aliveRef = useRef(false)
       // 「扫码时自动弹出的窗口」：登录成功后自动隐藏（手动点「显示窗口」的不算）
       const autoShown = useRef(false)
+      // 1.33.19：只有亲眼看到过「未登录」再变成「已登录」才自动收窗口。
+      // 否则浏览器里本来就登着时，前端刚知道已登录就会立刻把窗口关掉 —— 看起来就是闪退。
+      const sawOut = useRef(false)
 
       useEffect(() => { lsSet(KEYS.dyTab, tab) }, [tab])
       // 换了视频就把上一条的热评清掉，别显示串了
@@ -416,9 +419,11 @@ window.__ModuleLoader__.load({
           if (!autoShown.current) return
           const d = await call('dy.status').catch(() => null)
           if (!d || !d.alive) return
-          if (d.loggedIn && !d.snap?.verify) {
+          if (!d.loggedIn) { sawOut.current = true; return }   // 先看到未登录，说明这确实是扫码登进来的
+          if (sawOut.current && !d.snap?.verify) {
             autoShown.current = false
-            await call('dy.visible', { on: false }).catch(() => {})
+            sawOut.current = false
+            await call('dy.visible', { on: false, why: '登录完成' }).catch(() => {})
             setNote('登录成功 · 窗口已自动隐藏')
             call('state').catch(() => {})
           }
@@ -458,23 +463,22 @@ window.__ModuleLoader__.load({
 
       const doLogin = async () => {
         setBusy('login'); setNote('')
-        // 扫码后抖音常要再弹一次「身份验证 / 短信验证」，无头窗口点不了 —— 所以扫码就直接
-        // 唤醒浏览器窗口，登录（含验证）成功后由上面的 watcher 自动隐藏。
         autoShown.current = true
-        if (!st?.dyVisible) {
-          const v = await req('dy.visible', { on: true })
-          if (v && v.ok) setNote('已弹出浏览器窗口：扫码/验证完成后会自动隐藏')
-        }
+        sawOut.current = false
+        // 1.33.19：不再先调 dy.visible 再调 dy.login（两个请求挨着会抢浏览器重启，第一次点会闪窗）。
+        // 宿主在登录这一下自己切「有窗口」，并且先查登录态：已经登着就直接回，不会开窗又立刻关。
         const d = await req('dy.login')
         setBusy('')
-        if (d && d.ok && d.qr) { setQr(d.qr); setNote('已弹出浏览器窗口：扫码/验证完成后会自动隐藏') }
-        // 后端发现其实已经登录了：别再挂着「扫码登录」按钮，切成「退登」。
-        else if (d && d.alreadyLoggedIn) {
+        if (d && d.ok && d.qr) {
+          setQr(d.qr)
+          setNote('已弹出浏览器窗口：扫码/验证完成后会自动隐藏')
+          call('state').catch(() => {})
+        } else if (d && d.alreadyLoggedIn) {
+          // 后端发现其实已经登录了（且没开窗）：别再挂着「扫码登录」按钮，切成「退登」。
           setQr(''); setLoggedIn(true)
           autoShown.current = false
-          await call('dy.visible', { on: false }).catch(() => {})
           call('state').catch(() => {})
-          setNote('抖音已经登录了 · 窗口已自动隐藏')
+          setNote('抖音其实已经登录了，不用扫码')
         }
       }
 
@@ -482,7 +486,7 @@ window.__ModuleLoader__.load({
       const showWindow = async () => {
         const on = !st?.dyVisible
         setBusy('window')
-        const d = await req('dy.visible', { on })
+        const d = await req('dy.visible', { on, why: '手动' })
         setBusy('')
         if (d && d.ok) {
           setNote(on

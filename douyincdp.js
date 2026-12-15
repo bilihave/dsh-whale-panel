@@ -33,6 +33,43 @@ const EDGE_CANDIDATES = [
 export const FRAME_KEEP = 8
 
 /**
+ * 不开浏览器，直接读 profile 的 Cookie 库看「有没有登录票据」（只看 cookie 名字，不解密值）。
+ * 为什么需要：面板原来只在浏览器活着时才问得到登录态，浏览器一关就显示「未登录」，
+ * 用户点「扫码登录」→ 宿主开窗后才发现其实登着 → 立刻把窗关掉 → 看起来就是「第一次点会闪退」。
+ * v1.33.19：浏览器没开时也先读库，登录态和扫码按钮从一开始就一致。
+ */
+export async function profileLoginState(profile) {
+  try {
+    const { DatabaseSync } = await import('node:sqlite')
+    const file = path.join(profile, 'Default', 'Network', 'Cookies')
+    try { await fs.access(file) } catch { return { ok: true, alive: false, loggedIn: false, cookieCount: 0, marks: [], persisted: true } }
+    const db = new DatabaseSync(file, { readOnly: true })
+    try {
+      const rows = db.prepare("select name, CAST(expires_utc AS TEXT) as exp from cookies where host_key like '%douyin%'").all()
+      // expires_utc 是「1601 年起的微秒数」，比 JS 安全整数大 → 用 BigInt 比；
+      // 过期的 sessionid 不算登录（不然浏览器关了还显示「已登录」，一开窗才发现过期）。
+      const nowWin = BigInt(Date.now() + 11644473600000) * 1000n
+      const live = rows.filter((r) => {
+        let e = 0n
+        try { e = BigInt(String(r.exp || '0')) } catch {}
+        return e === 0n || e > nowWin
+      })
+      const names = live.map((r) => String(r.name || ''))
+      const marks = names.filter((n) => /session|sid|uid_tt|passport/.test(n)).slice(0, 8)
+      return {
+        ok: true, alive: false, persisted: true,
+        loggedIn: names.some((n) => /^sessionid/.test(n)),
+        cookieCount: names.length, marks,
+      }
+    } finally {
+      try { db.close() } catch {}
+    }
+  } catch (e) {
+    return { ok: false, alive: false, persisted: true, loggedIn: false, error: String(e?.message || e) }
+  }
+}
+
+/**
  * 起点兜底视频：只在「没打开过任何作品、也没有历史」时用来把登录框/自动刷带起来。
  * 任意一条公开作品都行；万一它没了，ensureVideo 会报错，让用户粘一条链接即可。
  */
@@ -679,6 +716,11 @@ export class DouyinCdp {
   }
 
   async loginQr() {
+    // 浏览器没开时先读 profile 里的 cookie 库：已经登着就别白开一次窗口再关（那看着就是闪退）
+    if (!this.cdp) {
+      const ps = await profileLoginState(this.profile)
+      if (ps.loggedIn) return { ok: false, alreadyLoggedIn: true, error: '抖音已经登录了（要换号先点「退登」再扫）' }
+    }
     await this.ensure()
     // 已经登录了就不折腾：直接告诉界面「你登着呢」
     const ls = await this.loginState()
@@ -713,8 +755,11 @@ export class DouyinCdp {
       return { qr }
     }
 
-    // 1) 当前页（通常是作品页）：直接试
-    let r = await attempt()
+    // 1) 当前页（通常是作品页）：直接试；空白页就别白等一轮了，直接去 /follow
+    let startSnap = null
+    try { startSnap = await this.snapshot() } catch {}
+    const blank = !startSnap || !/^https?:/i.test(String(startSnap.url || ''))
+    let r = blank ? { qr: null } : await attempt()
     if (r.qr) return { ok: true, qr: r.qr.qr }
 
     // 2) 没有作品页 / 被验证码拦了 → 去 `/follow`。
@@ -799,6 +844,13 @@ export class DouyinCdp {
         ws.close()
       }
     } catch {}
+    // 1.33.19：等调试端口真的消失再返回。以前 Browser.close 一发出就返回，调用方立刻用同一个
+    // profile/端口再拉一个窗口；新进程会把命令交给还没退干净的老进程，窗口弹一下就被带走 → 看起来「闪退」。
+    for (let i = 0; i < 60; i += 1) {
+      await sleep(100)
+      if (!(await portAlive(this.port))) break
+    }
+    this.launched = false
   }
 }
 
