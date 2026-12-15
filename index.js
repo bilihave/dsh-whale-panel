@@ -117,6 +117,21 @@ const DEFAULT_STATE = {
   dyAuto: true,
   /** 抖音浏览器显示窗口：默认无头；遇到抖音「身份验证」时手动切成有窗口，用户自己点 */
   dyVisible: false,
+  /* 抖音评论区设置（1.33.21，向 B站 的评论区设置看齐；但只出草稿，不自动发） */
+  /** 'off' = 不自动起草；'draft' = 按下面设置自动起草（都只存草稿） */
+  dyCommentMode: 'off',
+  /** 每天最多写几条评论草稿（0–200；自动和手动都算，0 = 不许写） */
+  dyCommentDailyCap: 3,
+  /** 今天已经写了几条抖音评论草稿 */
+  dyCommentsToday: 0,
+  /** 看到内容时自动写评论草稿的概率（0-1） */
+  dyCommentChance: 0.6,
+  /** 另补一条 @ 的概率（0-1） */
+  dyMentionChance: 0.5,
+  /** 与主人兴趣契合度达到这个值才 @（0-1） */
+  dyMentionThreshold: 0.7,
+  /** 要 @ 的抖音账号（昵称/抖音号；空 = 不 @） */
+  dyMentionName: '',
   /** 动态发布总开关：默认关，必须显式打开 + 每次确认才发（公开内容，风险比评论高） */
   dynamicPublishOn: false,
   /** 上次导出周报素材的目录与摘要 */
@@ -213,6 +228,7 @@ async function loadState() {
         state.spentToday = 0
         state.runsToday = 0
         state.commentedToday = 0
+        state.dyCommentsToday = 0
         state.tokensUsedToday = 0
         state.tokensUsedThisRun = 0
         state.exhausted = false
@@ -3103,6 +3119,8 @@ export function apply(ctx) {
   let dySession = null
   let dyAdvancing = false
   let dyLoggingIn = 0   // 正在扫码/取二维码：自动翻页先让路，别把登录框翻走
+  let dyDrafting = false   // 正在自动写抖音评论草稿：别重入
+  const dyDraftTried = new Set()   // 每个作品只掷一次骰子（本进程内）
   let dyLast = { url: '', t: 0 } // 上一拍的进度，用来识别「播完自己从头重放」
   // v1.33.17：从 feed/热榜只读接口拉来的候选（内存里，不落盘）；dySeen 记住本轮点开过的 id
   let dyQueue = { at: 0, items: [], total: 0, meta: [], dropped: null }
@@ -3200,6 +3218,7 @@ export function apply(ctx) {
       awemeId: id,
       url: url || snap?.url || '',
       title: String(snap?.title || cand?.desc || '').slice(0, 160),
+      desc: String(cand?.desc || prev?.desc || ''),
       author: String(snap?.author || cand?.author || ''),
       at: Date.now(),
       ...(cand
@@ -3252,6 +3271,118 @@ export function apply(ctx) {
     return { ok: true, aid, total: Number(j.total) || raw.length, hasMore: Boolean(j.has_more), comments }
   }
 
+  /* 抖音评论区设置（1.33.21）：字段和口径向 B站 看齐，但抖音只出草稿、不自动发。
+   * 每天上限照收；自动起草和手动写都算数；@ 只给文案，不替用户点发送。 */
+  const dyCommentQuota = (state) => {
+    const cap = Math.max(0, Number(state.dyCommentDailyCap ?? 3))
+    const used = Math.max(0, Number(state.dyCommentsToday || 0))
+    return { cap, used, left: Math.max(0, cap - used), reached: used >= cap }
+  }
+  const dyCommentCapError = (q) => `今日抖音评论草稿已达上限 ${q.cap} 条（明天重置，或去「评论」页把上限调大）`
+  /** 和 B站 同一套：先看契合度门槛，再掷 @ 概率；没填 @ 账号就直接不掷 */
+  const decideDyMention = (state, video) => {
+    const name = String(state.dyMentionName || '').trim()
+    if (!name) return ''
+    const chance = Math.min(1, Math.max(0, Number(state.dyMentionChance ?? 0.5)))
+    if (Math.random() > chance) return ''
+    const fit = fitScore(state, video, null)
+    if (!fit) return name
+    const need = Math.min(1, Math.max(0, Number(state.dyMentionThreshold ?? 0.7)))
+    if (fit.score < need) {
+      log('info', `抖音：契合度 ${(fit.score * 100).toFixed(0)}% < 阈值 ${(need * 100).toFixed(0)}%，这次不 @ ${name}`)
+      return ''
+    }
+    log('ok', `抖音：契合度 ${(fit.score * 100).toFixed(0)}%（${fit.hits.join('、') || '—'}），决定 @ ${name}`)
+    return name
+  }
+  /** 抖音：画面帧 + 热评 + 标题 → 一条评论草稿（带每日上限 / @ 计划；永不发送） */
+  const dyMakeDraft = async (state, snap, { frames, title, hint, auto } = {}) => {
+    const q = dyCommentQuota(state)
+    if (q.reached) return { ok: false, error: dyCommentCapError(q), capped: true }
+    const raw = await dySession.recentFrames(Math.max(1, Math.min(5, Number(frames) || 3)))
+    if (!raw.length) return { ok: false, error: '还没抓到画面：先让它播一下' }
+    let hot = ''
+    try {
+      const cs = await dyCommentList(dySession, snap, { count: 20 })
+      if (cs.ok && cs.comments.length) {
+        hot = '热评（只当理解视频/观众关注点的证据，不要照抄、不要模仿口吻）：' +
+          cs.comments.slice(0, 5).map((c) => `${c.user ? c.user + '：' : ''}${c.text.slice(0, 60)}（赞${c.digg}）`).join('；')
+      }
+    } catch {}
+    const paths = await writeDataUrls(raw.map((b) => 'data:image/jpeg;base64,' + b), 'dy')
+    const out = await runClipComment({
+      state, llm, attachments, route: currentRoute(),
+      platform: 'douyin',
+      title: String(title || snap?.title || '').slice(0, 120),
+      hint: [snap?.author ? `作者：${snap.author}` : '', String(hint || ''), hot].filter(Boolean).join(' '),
+      paths,
+    })
+    if (!out.ok) return out
+    const d = out.draft
+    if (!d.title || d.title === '（无标题画面）') d.title = snap?.title || ''
+    d.author = snap?.author || ''
+    d.url = String(snap?.url || '')
+    d.desc = String(state.dy?.desc || '')
+    d.auto = Boolean(auto)
+    // 和 B站 一样：@ 是单独一条提醒，不混进正文；这里只把文案备在草稿里
+    const atName = decideDyMention(state, { title: d.title, desc: d.desc })
+    if (atName) {
+      d.atName = atName
+      d.mention = mentionText(atName)
+    }
+    state.dyCommentsToday = Number(state.dyCommentsToday || 0) + 1
+    await saveState(state)
+    return out
+  }
+
+  /* 抖音「自动起草」：看作品时按设置自己写草稿（只写草稿，不发送）。
+   * B站 那边是每轮跑完评论；抖音这里是每看一条作品掷一次骰子，看够几秒才决定。 */
+  ctx.effect(() => {
+    const id = setInterval(async () => {
+      try {
+        if (dyDrafting || dyLoggingIn) return
+        if (!dySession || !dySession.alive) return
+        const state = await loadState()
+        if (state.paused) return
+        if (state.platform !== 'douyin') return
+        if (state.dyCommentMode !== 'draft') return
+        const q = dyCommentQuota(state)
+        if (q.reached) return
+        const snap = await dySession.snapshot()
+        if (!snap || snap.verify || snap.captcha || !snap.video) return
+        const m = String(snap.url || '').match(/\/video\/(\d{15,22})/)
+        const aid = m ? m[1] : ''
+        if (!aid) return          // 只对作品页写；/follow 这种信息流页不写（标题也不是这条视频的）
+        if (dyDraftTried.has(aid)) return
+        const v = snap.video
+        const dur = Number(v.d) || 0
+        if (!dur) return
+        const t = Number(v.t) || 0
+        const need = Math.min(10, Math.max(3, dur * 0.25))   // 至少先看几秒再决定
+        if (t < need) return
+        dyDraftTried.add(aid)
+        const chance = Math.min(1, Math.max(0, Number(state.dyCommentChance ?? 0.6)))
+        if (Math.random() > chance) {
+          log('info', `抖音：这条决定不写评论（${Math.round(chance * 100)}% 档）`)
+          return
+        }
+        dyDrafting = true
+        try {
+          const out = await dyMakeDraft(state, snap, { auto: true })
+          if (out.ok) {
+            log('ok', `抖音：自动写好一条评论草稿「${String(out.draft?.text || '').slice(0, 16)}…」` +
+              (out.draft?.atName ? `（另 @ ${out.draft.atName}）` : ''))
+          } else if (out.error) {
+            log('warn', `抖音自动起草没成：${out.error}`)
+          }
+        } finally {
+          dyDrafting = false
+        }
+      } catch {}
+    }, 5000)
+    return () => clearInterval(id)
+  })
+
   /* 抖音「自动往下刷」（1.33.7）。
    * 为什么要宿主来做：面板关了/切页签时没人驱动它，看完一条就停在最后一帧（主人：「跟断网一样」）。
    * 怎么翻：抖音的信息流（/?recommend=1）在无头里必弹滑块验证码，所以不碰；
@@ -3261,7 +3392,7 @@ export function apply(ctx) {
   ctx.effect(() => {
     const id = setInterval(async () => {
       try {
-        if (dyLoggingIn) return
+        if (dyLoggingIn || dyDrafting) return
         if (!dySession || !dySession.alive) return
         const state = await loadState()
         if (state.paused) return
@@ -3366,6 +3497,8 @@ export function apply(ctx) {
           'peakValley', 'peakPolicy', 'priceInput', 'priceOutput', 'offPeakDiscount',
           'tokenPerItem', 'targetCount', 'maxResume', 'tokensUsedToday',
           'dynamicPublishOn',
+          'dyCommentMode', 'dyCommentDailyCap', 'dyCommentChance',
+          'dyMentionChance', 'dyMentionThreshold', 'dyMentionName',
         ]) if (k in patch) state[k] = patch[k]
         state.dailyBudget = Math.max(0, Number(state.dailyBudget) || 0)
         state.perRunBudget = Math.max(0, Number(state.perRunBudget) || 0)
@@ -3386,6 +3519,13 @@ export function apply(ctx) {
         state.offTopicShare = Math.min(1, Math.max(0, Number(state.offTopicShare ?? 0.3)))
         state.mentionThreshold = Math.min(1, Math.max(0, Number(state.mentionThreshold ?? 0.7)))
         state.visionShots = Math.min(4, Math.max(1, Number(state.visionShots ?? 1)))
+        // 抖音评论区设置（1.33.21）：跟 B站 同口径夹取，但只支持「关 / 起草」
+        state.dyCommentMode = state.dyCommentMode === 'draft' ? 'draft' : 'off'
+        state.dyCommentDailyCap = Math.max(0, Math.min(200, Number(state.dyCommentDailyCap) || 0))
+        state.dyCommentChance = Math.min(1, Math.max(0, Number(state.dyCommentChance ?? 0.6)))
+        state.dyMentionChance = Math.min(1, Math.max(0, Number(state.dyMentionChance ?? 0.5)))
+        state.dyMentionThreshold = Math.min(1, Math.max(0, Number(state.dyMentionThreshold ?? 0.7)))
+        state.dyMentionName = String(state.dyMentionName || '').trim().slice(0, 40)
 
         // 总开关也能从普通 save 进来（前端「确认制」走的都是 save）
         if ('paused' in patch) {
@@ -3972,11 +4112,27 @@ export function apply(ctx) {
           let paths = (Array.isArray(body.images) ? body.images : []).map((x) => String(x || '').trim()).filter(Boolean)
           const dataUrls = (Array.isArray(body.dataUrls) ? body.dataUrls : []).map((x) => String(x || '')).filter(Boolean)
           if (dataUrls.length) paths = paths.concat(await writeDataUrls(dataUrls, 'clip'))
+          const plat = String(body.platform || 'douyin')
+          if (plat === 'douyin') {
+            const q = dyCommentQuota(state)
+            if (q.reached) return sendJson(res, 200, { ok: false, error: dyCommentCapError(q), capped: true })
+          }
           const out = await runClipComment({
             state, llm, attachments, route: currentRoute(),
-            platform: String(body.platform || 'douyin'),
+            platform: plat,
             title: body.title, hint: body.hint, paths,
           })
+          if (out.ok && plat === 'douyin') {
+            // 和自动/手动抖音草稿同一套计数与 @ 规则
+            out.draft.auto = false
+            const atName = decideDyMention(state, { title: out.draft.title, desc: '' })
+            if (atName) {
+              out.draft.atName = atName
+              out.draft.mention = mentionText(atName)
+            }
+            state.dyCommentsToday = Number(state.dyCommentsToday || 0) + 1
+            await saveState(state)
+          }
           return sendJson(res, 200, out)
         } catch (error) {
           log('err', `截图写评论失败：${error?.message || error}`)
@@ -4201,32 +4357,11 @@ export function apply(ctx) {
             return sendJson(res, 200, await dyCommentList(dy, snap, { count: body.count, cursor: body.cursor }))
           }
           if (sub === 'comment') {
-            // 用刚抓到的画面帧写评论，不需要用户再截图
-            const raw = await dy.recentFrames(Math.max(1, Math.min(5, Number(body.frames) || 3)))
-            if (!raw.length) return sendJson(res, 200, { ok: false, error: '还没抓到画面：先让它播一下' })
+            // 用刚抓到的画面帧写评论（1.33.21：和自动起草同一套上限 / @ 规则，仍只存草稿）
             const snap = await dy.snapshot()
-            // 热评当证据（只读）：挑高赞前 5 条，喂给模型时明确「别照抄」
-            let hot = ''
-            try {
-              const cs = await dyCommentList(dy, snap, { count: 20 })
-              if (cs.ok && cs.comments.length) {
-                hot = '热评（只当理解视频/观众关注点的证据，不要照抄、不要模仿口吻）：' +
-                  cs.comments.slice(0, 5).map((c) => `${c.user ? c.user + '：' : ''}${c.text.slice(0, 60)}（赞${c.digg}）`).join('；')
-              }
-            } catch {}
-            const paths = await writeDataUrls(raw.map((b) => 'data:image/jpeg;base64,' + b), 'dy')
-            const out = await runClipComment({
-              state, llm, attachments, route: currentRoute(),
-              platform: 'douyin',
-              title: String(body.title || snap?.title || '').slice(0, 120),
-              hint: [snap?.author ? `作者：${snap.author}` : '', String(body.hint || ''), hot].filter(Boolean).join(' '),
-              paths,
+            const out = await dyMakeDraft(state, snap, {
+              frames: body.frames, title: body.title, hint: body.hint, auto: false,
             })
-            if (out.ok) {
-              if (!out.draft.title || out.draft.title === '（无标题画面）') out.draft.title = snap?.title || ''
-              out.draft.author = snap?.author || ''
-              await saveState(state)
-            }
             return sendJson(res, 200, out)
           }
           if (sub === 'drop') {

@@ -51,6 +51,14 @@ const FULL = {
     { id: 'd1', bvid: 'BV1aa', aid: 1, title: '一条带贴合度的草稿', author: 'UP', text: '这条评论接着评论区那个点说的', at: new Date(now - 60000).toISOString(), status: 'ready', source: 'model', seenComments: 40, atName: 'demo-owner', material: 'subtitle', matchScore: 0.62, matchHits: ['剪辑', '开场'] },
     { id: 'd2', bvid: 'BV1bb', aid: 2, title: '一条被自检压住的草稿', author: 'UP2', text: '自检没过的草稿', at: new Date(now - 120000).toISOString(), status: 'held', reason: '太像 AI 写的', source: 'model', seenComments: 0, material: 'title', matchScore: null, matchHits: [] },
   ],
+  // 抖音评论区设置（1.33.21）：覆盖「开启 + 草稿 + @」分支
+  dyVisible: false, dyAuto: true, dyCommentMode: 'draft', dyCommentDailyCap: 3, dyCommentsToday: 1,
+  dyCommentChance: 0.6, dyMentionChance: 0.5, dyMentionThreshold: 0.7, dyMentionName: 'demo-owner',
+  dyDrafts: [{
+    id: 'dd1', at: new Date(now - 60000).toISOString(), title: '抖音草稿一条', author: 'UP3',
+    text: '画面里那个转身真的绝了', auto: true, atName: 'demo-owner', mention: '@demo-owner 这个想让你看看',
+  }],
+  dyHistory: [{ url: 'https://www.douyin.com/video/1', title: '抖音看过的', author: 'UP3', at: new Date(now - 120000).toISOString() }],
 }
 const CAP = { ...FULL, commentedToday: 10, commentDailyCap: 10, nextRunAt: now + 3_600_000, capBlockedDay: '2026-10-29' }
 const PAUSED = { ...FULL, paused: true, runningSince: 0, nextRunAt: 0 }
@@ -64,6 +72,9 @@ if (tabArg) store['dsh-whale-panel:tab'] = tabArg.slice('--tab='.length)
 // `--plat=douyin`：面板最上面那个平台开关是字符串型 useState，同样只能从 localStorage 预置
 const platArg = process.argv.find((a) => a.startsWith('--plat='))
 if (platArg) store['dsh-whale-panel:platform'] = platArg.slice('--plat='.length)
+// `--dytab=monitor|comment|record`：抖音分区自己的页签
+const dyTabArg = process.argv.find((a) => a.startsWith('--dytab='))
+if (dyTabArg) store['dsh-whale-panel:dytab'] = dyTabArg.slice('--dytab='.length)
 global.window = {
   localStorage: {
     getItem: (k) => (k in store ? store[k] : null),

@@ -334,6 +334,10 @@ window.__ModuleLoader__.load({
       const [stats, setStats] = useState(null)
       // 当前作品的热评（只读；写评论时会当证据喂给模型）
       const [comments, setComments] = useState([])
+      // 抖音评论区设置（1.33.21）：数字/文本用本地缓冲，别被轮询回写吃掉字；滑杆用本地覆盖保证跟手
+      const [capDraft, setCapDraft] = useState(null)
+      const [mentionDraft, setMentionDraft] = useState(null)
+      const [cfgDraft, setCfgDraft] = useState({})
       const seq = useRef(0)
       const tick = useRef(0)
       const aliveRef = useRef(false)
@@ -691,7 +695,100 @@ window.__ModuleLoader__.load({
         ),
       )
 
+      // 抖音评论区设置（1.33.21）：跟 B站 同名的设置项，但只出草稿、不自动发
+      const saveDyCfg = (patch) => req('save', { patch })
+      const commitDyCap = () => {
+        const raw = capDraft === null ? (st?.dyCommentDailyCap ?? 3) : capDraft
+        const n = Math.max(0, Math.min(200, Math.round(Number(raw) || 0)))
+        setCapDraft(null)
+        saveDyCfg({ dyCommentDailyCap: n })
+      }
+      const commitDyMention = () => {
+        const v = String(mentionDraft === null ? (st?.dyMentionName || '') : mentionDraft).trim().slice(0, 40)
+        setMentionDraft(null)
+        saveDyCfg({ dyMentionName: v })
+      }
+      const dyCmtOn = st?.dyCommentMode === 'draft'
+      const dyCfgVal = (key, fallback) => {
+        const v = Object.prototype.hasOwnProperty.call(cfgDraft, key) ? cfgDraft[key] : (st?.[key] ?? fallback)
+        return Math.min(1, Math.max(0, Number(v) || 0))
+      }
+      const setDyRange = (key, v) => {
+        setCfgDraft((prev) => ({ ...prev, [key]: v }))   // 本地先动，避免等服务端回包时滑杆弹回去
+        saveDyCfg({ [key]: v })
+      }
+      const dyRange = (key, label, fallback, hintText) => h('div', { style: { display: 'grid', gap: 4, marginTop: 2 } },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+          h('span', { style: { ...css.label, flex: 1 } }, label),
+          h('span', { style: { ...css.meta, color: C.accent } }, `${Math.round(dyCfgVal(key, fallback) * 100)}%`),
+        ),
+        h('input', {
+          type: 'range', min: 0, max: 100, step: 5,
+          style: { width: '100%', accentColor: C.accent },
+          value: Math.round(dyCfgVal(key, fallback) * 100),
+          onChange: (e) => setDyRange(key, Number(e.target.value) / 100),
+        }),
+        hintText ? h('span', { style: css.faint }, hintText) : null,
+      )
+      const dyCommentCard = h('div', { style: css.card2 },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+          h('span', { style: { ...css.secTitle, flex: 1 } }, '评论区 · 自动起草'),
+          h('span', { style: { ...css.faint, color: dyCmtOn ? C.accent : C.faint } },
+            dyCmtOn ? '已开启' : '已关闭'),
+          h(Switch, {
+            on: dyCmtOn, C, title: '抖音评论区（只出草稿）',
+            onChange: () => saveDyCfg({ dyCommentMode: dyCmtOn ? 'off' : 'draft' }),
+          }),
+        ),
+        h('span', { style: css.faint },
+          '抖音只自动生成评论草稿和 @ 文案，不替你发；要发还是你自己在抖音里点。'),
+        dyCmtOn
+          ? h('div', { style: { display: 'grid', gap: 6 } },
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
+                h('span', { style: { ...css.label, flex: 1 } }, '每天最多写几条草稿'),
+                h('input', {
+                  style: { ...css.input, width: 60 },
+                  type: 'text', inputMode: 'numeric',
+                  value: capDraft === null ? String(st?.dyCommentDailyCap ?? 3) : capDraft,
+                  onChange: (e) => setCapDraft(e.target.value),
+                  onKeyDown: (e) => { if (e.key === 'Enter') commitDyCap() },
+                }),
+                h('button', {
+                  style: { ...css.btnOn, fontSize: 10.5, padding: '3px 8px' },
+                  title: '确认（回车）', onClick: commitDyCap,
+                }, '确认'),
+              ),
+              h('span', { style: css.faint },
+                `今日已写 ${st?.dyCommentsToday || 0} / ${st?.dyCommentDailyCap ?? 3}（自动起草和手动写都算；0 = 不许写）`),
+              dyRange('dyCommentChance', '看到内容时自动起草的概率', 0.6,
+                '和 B站 的「看到内容时去评论的概率」一个意思；每条作品只掷一次骰子。'),
+              dyRange('dyMentionChance', '另补一条 @ 的概率', 0.5,
+                '和正文分开，单独一条只表达「想让你看看」；抖音这边只给文案，不自动发。'),
+              dyRange('dyMentionThreshold', '契合度达到多少才 @', 0.7,
+                '和 B站 同一套契合度门槛：低于这个值连骰子都不掷。'),
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, marginTop: 2 } },
+                h('span', { style: { ...css.label, flex: 1 } }, '要 @ 的抖音账号（昵称/抖音号）'),
+                h('input', {
+                  style: { ...css.input, width: 120 },
+                  value: mentionDraft === null ? (st?.dyMentionName || '') : mentionDraft,
+                  placeholder: '留空 = 不 @',
+                  onChange: (e) => setMentionDraft(e.target.value),
+                  onKeyDown: (e) => { if (e.key === 'Enter') commitDyMention() },
+                }),
+                h('button', {
+                  style: { ...css.btnOn, fontSize: 10.5, padding: '3px 8px' },
+                  title: '确认（回车）', onClick: commitDyMention,
+                }, '确认'),
+              ),
+              h('span', { style: css.faint },
+                '按这个昵称/抖音号生成 @ 文案；草稿在「记录」页，可以一键复制。'),
+            )
+          : h('span', { style: css.faint },
+              '打开后按 B站 同款设置自动起草：每日上限 / 评论概率 / @ 概率 / @ 阈值 / @ 账号。'),
+      )
+
       const commentPage = h('div', { style: { display: 'grid', gap: 8 } },
+        dyCommentCard,
         h('div', { style: css.card2 },
           h('div', { style: css.secTitle }, '用画面帧写一条评论'),
           h('div', { style: css.faint },
@@ -749,12 +846,20 @@ window.__ModuleLoader__.load({
 
       const recordPage = h('div', { style: { display: 'grid', gap: 8 } },
         h('div', { style: css.card2 },
-          h('div', { style: css.secTitle }, `抖音草稿 ${(st?.dyDrafts || []).length} / 3`),
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
+            h('span', { style: { ...css.secTitle, flex: 1 } }, `抖音草稿 ${(st?.dyDrafts || []).length} / 3`),
+            h('span', { style: css.faint },
+              `今日 ${st?.dyCommentsToday || 0} / ${st?.dyCommentDailyCap ?? 3}`),
+          ),
           (st?.dyDrafts || []).length
             ? (st.dyDrafts || []).map((d) => h('div', { key: d.id, style: css.item },
-                h('div', { style: css.meta }, `${String(d.at || '').slice(11, 16)} · ${(d.title || '无标题').slice(0, 22)}`),
+                h('div', { style: css.meta }, `${String(d.at || '').slice(11, 16)} · ${(d.title || '无标题').slice(0, 22)}${d.auto ? ' · 自动' : ''}`),
                 h('div', { style: { fontSize: 12 } }, d.text),
-                h('div', { style: { display: 'flex', gap: 6 } },
+                d.atName
+                  ? h('div', { style: { ...css.faint, color: C.accent } },
+                      `另补一条 @：${d.mention || ('@' + d.atName + ' 想让你看看这个')}`)
+                  : null,
+                h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
                   h('button', {
                     style: css.btn,
                     onClick: () => {
@@ -762,6 +867,16 @@ window.__ModuleLoader__.load({
                       setNote('已复制一条草稿')
                     },
                   }, '复制'),
+                  d.atName
+                    ? h('button', {
+                        style: css.btn,
+                        onClick: () => {
+                          const t = d.mention || ('@' + d.atName + ' 想让你看看这个')
+                          try { navigator.clipboard?.writeText(t) } catch {}
+                          setNote('已复制 @ 文案')
+                        },
+                      }, '复制 @ 文案')
+                    : null,
                   h('button', {
                     style: css.btn, onClick: async () => { await call('dy.drop', { id: d.id }).catch(() => {}) },
                   }, '删掉'),
