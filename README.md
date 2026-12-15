@@ -34,34 +34,32 @@
 | 不承诺站外什么都能播 | 受 UP 主嵌入开关与防盗链限制，这里只保证**状态可观测** |
 | 不评价政治 / 政府 / 前沿科学 | 三层闸门写死在代码里（见「评论条例」一节） |
 
-## 界面演示（当前版本）
+## 实机演示（真机截图，账号信息已打码）
 
-> 这九张按白鲸台当前版本的面板组件**真实渲染树**导出，使用演示数据（`demo-owner` 等），不含任何账号信息。
-> 想按自己的数据重出：`node tools/render-probe.cjs full --open --tab=learn --html=…` → `node tools/panel-shot.cjs …`（详见 [`docs/screenshots/README.md`](docs/screenshots/README.md)）。
+> 都是 DSH 桌面版 0.2.x 上实拍的（2026-12-15，白鲸台 v1.33.21）。**UID 已马赛克，登录二维码已打码或裁掉**——
+> 打码口径写在 [`docs/screenshots/README.md`](docs/screenshots/README.md)。
 
 <table>
 <tr>
-<td width="33%"><img src="https://raw.githubusercontent.com/bilihave/dsh-whale-panel/main/docs/screenshots/01-learn.png" alt="学习页：兴趣画像"><br><sub><b>学习</b> · 画像词大小随权重；半衰期、自动学习概率</sub></td>
-<td width="33%"><img src="https://raw.githubusercontent.com/bilihave/dsh-whale-panel/main/docs/screenshots/02-run.png" alt="运行页：账号 / 峰谷 / 预算 / 连播"><br><sub><b>运行</b> · 账号（B站）· 峰谷模式 · 日上限/单次上限 · 连播</sub></td>
-<td width="33%"><img src="https://raw.githubusercontent.com/bilihave/dsh-whale-panel/main/docs/screenshots/03-monitor.png" alt="监测页：播放与事件流"><br><sub><b>监测</b> · 播放状态 + 事件流开关 + 从头再放</sub></td>
+<td width="33%"><img src="https://raw.githubusercontent.com/bilihave/dsh-whale-panel/main/docs/screenshots/01-learn.png" alt="学习页：兴趣画像"><br><sub><b>学习</b> · 兴趣画像 · 手动话题权重最高 · 上次学习（UID 已打码）</sub></td>
+<td width="33%"><img src="https://raw.githubusercontent.com/bilihave/dsh-whale-panel/main/docs/screenshots/02-run.png" alt="运行页：账号 / 峰谷 / 预算 / 连播"><br><sub><b>运行</b> · 账号（B站）· 峰谷模式 · 日上限/单次上限 · 连播 · 每轮目标条数</sub></td>
+<td width="33%"><img src="https://raw.githubusercontent.com/bilihave/dsh-whale-panel/main/docs/screenshots/03-monitor.png" alt="监测页：播放与事件流"><br><sub><b>监测</b> · 正在播的那条 + 画面 + 事件流开关</sub></td>
 </tr>
 <tr>
-<td width="33%"><img src="https://raw.githubusercontent.com/bilihave/dsh-whale-panel/main/docs/screenshots/04-history.png" alt="记录页：看过的与已发评论"><br><sub><b>记录</b> · 投稿素材包 · 「它看过的」带 <code>plugin</code> 标记 · 已发送的评论带 rpid</sub></td>
-<td width="33%"><img src="https://raw.githubusercontent.com/bilihave/dsh-whale-panel/main/docs/screenshots/05-comment-settings.png" alt="运行页下半：评论区设置"><br><sub><b>评论区设置</b> · 档位 / 每天几条 / 最少看够多久 / 风格闸 / 抽帧看画面</sub></td>
-<td width="33%"><sub>更多截图欢迎 PR；若换成真机截图，打码口径见 <a href="docs/screenshots/README.md">docs/screenshots/README.md</a></sub></td>
+<td width="33%"><img src="https://raw.githubusercontent.com/bilihave/dsh-whale-panel/main/docs/screenshots/04-history.png" alt="记录页：看过的与已发评论"><br><sub><b>记录</b> · 投稿素材包 · 动态草稿 · 「它看过的」· 已发送的评论</sub></td>
+<td width="33%"><img src="https://raw.githubusercontent.com/bilihave/dsh-whale-panel/main/docs/screenshots/05-comment-settings.png" alt="运行页下半：评论区设置"><br><sub><b>评论区设置</b> · 档位 / 每天最多几条 / 看多久换片 / 风格闸 / 抽帧看画面</sub></td>
+<td width="33%"><img src="https://raw.githubusercontent.com/bilihave/dsh-whale-panel/main/docs/screenshots/06-notes.png" alt="留言页：它自己冒出来的改进建议"><br><sub><b>留言</b> · 它自己冒出来的改进建议 · 采纳 / 先不用 / 我的想法</sub></td>
 </tr>
 </table>
 
-### 平台切换与抖音模式（1.33.x）
+### 抖音模式与评论区设置（1.33.x）
+
+> 每张图最上面那行都能切「B站 / 抖音」；点抖音就换成监测 / 评论 / 记录三页。
 
 <table>
 <tr>
-<td width="50%"><img src="https://raw.githubusercontent.com/bilihave/dsh-whale-panel/main/docs/screenshots/06-bili-mode.png" alt="B站模式：最上面一行平台切换，B站高亮"><br><sub><b>B站模式</b> · 最上面一行「B站 / 抖音」，亮的是 B站；下面还是原来那五页</sub></td>
-<td width="50%"><img src="https://raw.githubusercontent.com/bilihave/dsh-whale-panel/main/docs/screenshots/07-douyin-mode.png" alt="抖音模式：监测 / 评论 / 记录"><br><sub><b>抖音模式</b> · 换成自己的三页（监测 / 评论 / 记录）；开始刷 / 扫码登录 / 画面预览 / 看完自动下一条</sub></td>
-</tr>
-<tr>
-<td width="50%"><img src="https://raw.githubusercontent.com/bilihave/dsh-whale-panel/main/docs/screenshots/08-douyin-comment.png" alt="抖音评论区设置：向 B站 看齐"><br><sub><b>抖音 · 评论区设置</b> · 评论区开关 / 每日草稿上限 / 评论概率 / @ 概率 / @ 阈值 / 要 @ 的抖音账号（只出草稿，不自动发）</sub></td>
-<td width="50%"><img src="https://raw.githubusercontent.com/bilihave/dsh-whale-panel/main/docs/screenshots/09-douyin-record.png" alt="抖音记录页：草稿与 @ 文案"><br><sub><b>抖音 · 记录</b> · 草稿带「自动」标记 + 「另补一条 @：…」 + 一键复制 @ 文案</sub></td>
+<td width="50%"><img src="https://raw.githubusercontent.com/bilihave/dsh-whale-panel/main/docs/screenshots/07-douyin-mode.png" alt="抖音模式：监测 / 评论 / 记录"><br><sub><b>抖音 · 监测</b> · 继续刷 / 扫码登录 / 候选池 + 互动数 / 画面预览（截图时在扫码登录，二维码已打码）</sub></td>
+<td width="50%"><img src="https://raw.githubusercontent.com/bilihave/dsh-whale-panel/main/docs/screenshots/08-douyin-comment.png" alt="抖音评论区设置：向 B站 看齐"><br><sub><b>抖音 · 评论区设置</b> · 开关 / 每日草稿上限 / 评论概率 / @ 概率 / @ 阈值 / 要 @ 的抖音账号（只出草稿，不自动发）</sub></td>
 </tr>
 </table>
 
