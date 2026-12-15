@@ -145,7 +145,9 @@ const React = {
     if (typeof init === 'function') v = init()
     else if (init === null) { v = fakeNulls[nullCount] ?? null; nullCount += 1 }
     else if (Array.isArray(init)) {
-      v = init.length ? init : (ST ? [{ bvid: 'BV1aa', title: '条目', aid: 1, cid: 2, duration: 300, at: now, text: '日志行', kind: 'info', level: 'info' }] : [])
+      // 只有 Panel 自己的「事件流」数组给一条假日志（B站 监测页要看到样子）；
+      // DySection 里的 comments / pick 这些空数组保持空，否则会多出「日志行」和一个坏图占位。
+      v = init.length ? init : ((ST && hookOwner === 'Panel') ? [{ bvid: 'BV1aa', title: '条目', aid: 1, cid: 2, duration: 300, at: now, text: '日志行', kind: 'info', level: 'info' }] : [])
     } else v = init
     if (typeof v === 'boolean') {
       boolStateCount += 1
