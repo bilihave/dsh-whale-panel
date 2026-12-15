@@ -358,13 +358,16 @@ window.__ModuleLoader__.load({
         }
       }, [call])
 
-      // 面板开着就取画面；每 4 拍同步一次标题/进度。浏览器没开就什么都不做（不会偷偷拉起）。
+      // 面板开着就取画面；每 30 拍（约 6 秒）同步一次标题/进度。浏览器没开就什么都不做（不会偷偷拉起）。
       // 总开关关着（off）时整段跳过：关就是关，抖音这边也不许再动。
       // ⚠️ 1.33.6 起「不跟手」的修法：
       //   ① 只在**监测页 + 页面可见 + 没在拖动浮窗**时取帧 —— 拖动时每移动一像素都重渲染，
       //      再叠一张大图就是灾难；
       //   ② 不再维护 4 张缩略图（那是几百 KB 的 dataURL，每次重渲染都要带着走），
       //      评论页只需要「最近一帧」，真正的 3 帧由宿主那边保存。
+      // ⚠️ 1.33.20：轮询从 1.5s 改成 0.2s（5fps）。之前面板里像「卡成 PPT」不是抖音卡：
+      //    宿主本身在 30fps 播（实测页面 rAF 49fps、视频 1s 走 1s），是前端每 1.5s 才来取一帧。
+      //    dy.frame 实测只要 5-10ms、每帧 ~26KB（localhost），5fps 完全扛得住。
       useEffect(() => {
         if (off) return undefined
         let stopped = false
@@ -373,7 +376,7 @@ window.__ModuleLoader__.load({
           if (onHold && onHold()) return      // 正在拖浮窗：让路
           tick.current += 1
           try {
-            if (tick.current % 4 === 1 || !aliveRef.current) {
+            if (tick.current % 30 === 1 || !aliveRef.current) {
               const s = await call('dy.status')
               if (stopped || !s) return
               aliveRef.current = Boolean(s.alive)
@@ -393,8 +396,8 @@ window.__ModuleLoader__.load({
           } catch {}
         }
         run()
-        // 1.5s 一帧足够看清动静；再快只是把面板拖钝
-        const id = setInterval(run, 1500)
+        // 0.2s 一帧 ≈ 5fps：面板预览要能看出「在动」，又不至于把整块面板拖钝
+        const id = setInterval(run, 200)
         return () => { stopped = true; clearInterval(id) }
       }, [call, tab, off, onHold])
 
