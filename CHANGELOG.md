@@ -1,5 +1,38 @@
 # Changelog
 
+## 1.33.18 — 2026-12-15
+
+**学它「怎么用抖音」：读热评（只读）→ 当写评论的证据**
+
+继续读 dsh-douyin-scroll 的 `cdp-fetch.mjs` / `api-comments.py`（只读，没装它）。它踩出的真知识：
+
+- 抖音的签名 SDK（bdms）**只钩 XMLHttpRequest，不钩 fetch**；
+- 空首页 `/` 上 SDK 不启动，**视频页** `/video/<id>` 上才活；
+- 页面里用 XHR 调 `/aweme/v1/web/comment/list/`，SDK 自动补 a_bogus → 200 / status_code=0 有真 body。
+  （我们用 fetch 试过，200 软拒 + 空 body / 超时——正对应它的结论。）
+
+### 新增
+
+- `DouyinCdp.apiXhr(path)`：在页面上下文用 XHR 取 JSON（带 200/timeout/空 body/status_code 校验）。
+- `dy.comments`：读当前作品热评（1 页 20 条，按赞排序，返回 cid/文本/昵称/赞/时间）。
+- `dy.comment`（抖音草稿）：写评论前读热评，把前 5 条高赞作为「证据」附进提示词，
+  并明确「只当理解视频/观众关注点的证据，不要照抄、不要模仿口吻」；`hint` 上限 200→800。
+- 面板「评论」页：加「读热评」按钮 + 显示前 5 条热评与赞数；文案从「不读评论区」改为
+  「看画面和标题，也能读热评（只读）」。
+- `douyinapi.js` 导出 `DY_COMMON`，评论接口复用同一组公共参数。
+
+### 实测
+
+- 宿主 harness（登录态 profile 副本）：`dy.open` 视频 → `dy.comments` `ok=true`，total=6570、20 条；
+  热评如「仨小孩儿的外套颜色也很刘关张（赞 5999）」等。
+- 页面内 XHR 探针：XHR 被 bdms 接管（patched=true），200 / status_code=0。
+
+### 需要
+
+宿主 + 客户端都改了：**重启 DSH** + 刷新页面。只读，不写评论、不回复、不点赞。
+
+---
+
 ## 1.33.17 — 2026-12-15
 
 **抖音刷片：先「挑」再看（借鉴 dsh-douyin-scroll 的选片思路）**

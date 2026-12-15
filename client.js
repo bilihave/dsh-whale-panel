@@ -332,6 +332,8 @@ window.__ModuleLoader__.load({
       // 候选池（feed/热榜只读接口挑出来的）与当前视频的互动数据
       const [queue, setQueue] = useState(null)
       const [stats, setStats] = useState(null)
+      // 当前作品的热评（只读；写评论时会当证据喂给模型）
+      const [comments, setComments] = useState([])
       const seq = useRef(0)
       const tick = useRef(0)
       const aliveRef = useRef(false)
@@ -339,6 +341,8 @@ window.__ModuleLoader__.load({
       const autoShown = useRef(false)
 
       useEffect(() => { lsSet(KEYS.dyTab, tab) }, [tab])
+      // 换了视频就把上一条的热评清掉，别显示串了
+      useEffect(() => { setComments([]) }, [snap?.url])
 
       const req = useCallback(async (action, extra) => {
         try {
@@ -494,6 +498,17 @@ window.__ModuleLoader__.load({
         setBusy('')
         if (d && d.ok) { setText(d.text || ''); setNote('写好了 · 已存进抖音草稿区'); call('state').catch(() => {}) }
         else if (d && d.skipped) { setText(''); setNote('跳过：' + (d.reason || '像广告/带货')) }
+      }
+
+      // 只读当前作品的热评（视频页里 XHR，由抖音自己的 SDK 签名）
+      const loadComments = async () => {
+        setBusy('cmtread'); setNote('正在读热评…')
+        const d = await req('dy.comments', { count: 20 })
+        setBusy('')
+        if (d && d.ok) {
+          setComments(d.comments || [])
+          setNote(`读到 ${(d.comments || []).length} 条热评（共 ${d.total || 0} 条）`)
+        } else setComments([])
       }
 
       const pickFiles = (e) => {
@@ -673,16 +688,28 @@ window.__ModuleLoader__.load({
         h('div', { style: css.card2 },
           h('div', { style: css.secTitle }, '用画面帧写一条评论'),
           h('div', { style: css.faint },
-            '它只看得见画面和标题 —— 不读评论区、不刷评论。带货/招商类会直接跳过。'),
+            '它看得到画面和标题，也能读当前作品的热评（只读）—— 热评只当证据，不照抄；带货/招商类直接跳过。'),
           frame
             ? h('img', { src: frame, style: { ...css.thumb, width: '100%', height: 96 }, alt: '当前画面' })
             : h('div', { style: css.empty }, '还没有画面。先去「监测」打开一条作品。'),
           h('div', { style: css.faint },
             '按的是宿主刚抓到的那几帧，不是这张预览 —— 这张只是为了让你知道它在看什么。'),
-          h('button', {
-            style: { ...css.primary, opacity: frame ? 1 : 0.5 },
-            disabled: !frame || busy === 'cmt', onClick: writeComment,
-          }, busy === 'cmt' ? '看着画面…' : '用最近 3 帧写评论'),
+          h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+            h('button', { style: css.btn, disabled: busy === 'cmtread', onClick: loadComments },
+              busy === 'cmtread' ? '读热评…' : '读热评'),
+            h('button', {
+              style: { ...css.primary, opacity: frame ? 1 : 0.5 },
+              disabled: !frame || busy === 'cmt', onClick: writeComment,
+            }, busy === 'cmt' ? '看着画面…' : '用最近 3 帧写评论'),
+          ),
+          comments.length
+            ? h('div', { style: { display: 'grid', gap: 4 } },
+                h('div', { style: css.faint }, '热评（也只作为写评论的参考）'),
+                comments.slice(0, 5).map((c, i) => h('div', { key: c.cid || i, style: { ...css.faint, lineHeight: 1.5 } },
+                  String(c.text || '').slice(0, 80),
+                  h('span', { style: { color: C.accent, marginLeft: 4 } }, `赞 ${fmtCnt(c.digg)}`),
+                )))
+            : null,
         ),
         h('div', { style: css.card2 },
           h('div', { style: css.secTitle }, '或者自己选图'),

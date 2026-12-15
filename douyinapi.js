@@ -15,7 +15,7 @@
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36'
 
-const COMMON = 'device_platform=webapp&aid=6383&channel=channel_pc_web&pc_client_type=1' +
+export const DY_COMMON = 'device_platform=webapp&aid=6383&channel=channel_pc_web&pc_client_type=1' +
   '&version_code=190500&version_name=19.5.0&cookie_enabled=true' +
   '&screen_width=1920&screen_height=1080&browser_language=zh-CN' +
   '&browser_platform=Win32&browser_name=Chrome&browser_version=141.0.0.0' +
@@ -101,7 +101,7 @@ export async function fetchDouyinCandidates(cookie, { pages = 3, limit = 12, now
   const meta = []
   for (let i = 1; i <= pages; i += 1) {
     try {
-      const j = await get(`/aweme/v1/web/tab/feed/?${COMMON}&count=20&refresh_index=${i}`)
+      const j = await get(`/aweme/v1/web/tab/feed/?${DY_COMMON}&count=20&refresh_index=${i}`)
       const before = bag.size
       walkAwemes(j, bag)
       meta.push({ src: `feed#${i}`, new: bag.size - before, status: j && j.status_code })
@@ -111,7 +111,7 @@ export async function fetchDouyinCandidates(cookie, { pages = 3, limit = 12, now
     await sleep(1200)
   }
   try {
-    const j = await get(`/aweme/v1/web/hot/search/list/?${COMMON}&detail_list=1`)
+    const j = await get(`/aweme/v1/web/hot/search/list/?${DY_COMMON}&detail_list=1`)
     const before = bag.size
     walkAwemes(j, bag)
     meta.push({ src: 'hot-search', new: bag.size - before, status: j && j.status_code })

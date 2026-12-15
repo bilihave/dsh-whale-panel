@@ -467,6 +467,46 @@ export class DouyinCdp {
     return { awemeId, url, snap: finalSnap, error: '' }
   }
 
+  /**
+   * 在页面上下文里发一个 GET 并返回 JSON（v1.33.18，借鉴 dsh-douyin-scroll 的 cdp-fetch）。
+   * ⚠️ 抖音的签名 SDK（bdms）只钩 XMLHttpRequest，不钩 fetch：
+   *   - 必须在 /video/<id> 这类页面（SDK 已启动）；
+   *   - 用 XHR 才自动补 a_bogus；fetch 会拿到 200 软拒 + 空 body。
+   * 2026-12-15 实测：视频页里 XHR 读评论接口 200、status_code=0。
+   */
+  async apiXhr(pathname, { timeoutMs = 20000 } = {}) {
+    if (!this.cdp) return { ok: false, error: '浏览器没开' }
+    const url = String(pathname || '')
+    if (!url) return { ok: false, error: '没有路径' }
+    const js = `(async () => {
+      return await new Promise((resolve) => {
+        try {
+          const x = new XMLHttpRequest()
+          x.open('GET', ${JSON.stringify(url)}, true)
+          x.timeout = ${Number(timeoutMs) || 20000}
+          x.onreadystatechange = () => {
+            if (x.readyState !== 4) return
+            let j = null
+            try { j = JSON.parse(x.responseText) } catch {}
+            resolve({ status: x.status, body: j, len: (x.responseText || '').length, head: j ? '' : (x.responseText || '').slice(0, 160) })
+          }
+          x.onerror = () => resolve({ status: 0, body: null, error: 'onerror' })
+          x.ontimeout = () => resolve({ status: 0, body: null, error: 'timeout' })
+          x.send()
+        } catch (e) { resolve({ status: -1, body: null, error: String(e && e.message || e) }) }
+      })
+    })()`
+    try {
+      const r = await this.cdp.eval(js, (Number(timeoutMs) || 20000) + 6000)
+      if (!r) return { ok: false, error: '页面没返回' }
+      if (r.error) return { ok: false, error: r.error }
+      if (r.status !== 200) return { ok: false, error: 'HTTP ' + r.status }
+      if (!r.body) return { ok: false, error: '空响应（风控软拒 / 没登录 / SDK 没就绪）' }
+      if (Number(r.body.status_code) !== 0) return { ok: false, error: '抖音 status_code=' + r.body.status_code }
+      return { ok: true, body: r.body }
+    } catch (e) { return { ok: false, error: String(e.message || e) } }
+  }
+
   async snapshot() {
     if (!this.cdp) return null
     try {

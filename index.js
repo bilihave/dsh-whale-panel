@@ -2104,7 +2104,7 @@ const COMMENT_SYSTEM = [
  * 所以要求换成「说出画面里具体的东西」，并且明确允许 AD_SKIP。
  */
 const CLIP_SYSTEM = [
-  '你在替一个普通用户给一条短视频写评论。你只能看到几张关键画面，看不到评论区。',
+  '你在替一个普通用户给一条短视频写评论。你只能看到几张关键画面；可能附有几条热评作为参考（只当证据，不要照抄、不要模仿口吻）。',
   '只输出评论正文：不要解释、不要引号、不要 @、不要链接、不要话题标签。',
   '',
   '【必须落在画面上】',
@@ -2969,7 +2969,7 @@ async function runClipComment({ state, llm, attachments, route, platform, title,
   const clip = await import(new URL('./clipcomment.js', import.meta.url).href)
   const list = (Array.isArray(paths) ? paths : []).map((x) => String(x || '').trim()).filter(Boolean).slice(0, 5)
   const ttl = String(title || '').trim().slice(0, 120)
-  const hn = String(hint || '').trim().slice(0, 200)
+  const hn = String(hint || '').trim().slice(0, 800)
   if (!list.length) return { ok: false, error: '至少要给一张画面' }
   if (!attachments?.saveImage) return { ok: false, error: '宿主没有 attachments 服务，存不了图' }
   if (!llm || !route?.provider) return { ok: false, error: '模型不可用' }
@@ -3209,6 +3209,30 @@ export function apply(ctx) {
       return { moved: true, via: 'recommend', cand: null, snap: r.after, url: r.after?.url || '' }
     }
     return { moved: false, error: r.error || '', snap: r.after || null }
+  }
+
+  /* 读某条作品的热评（v1.33.18，借鉴 dsh-douyin-scroll 的「评论区证据」）：
+   * 不走自实现签名器 —— 在视频页里用 XHR，抖音自己的 bdms 会补 a_bogus。
+   * 只读，不点赞、不回复；拿前几条高赞给评论草稿当证据。 */
+  const dyCommentList = async (dy, snap, { count = 20, cursor = 0 } = {}) => {
+    const aid = (String(snap?.url || '').match(/\/video\/(\d{15,22})/) || [])[1]
+    if (!aid) return { ok: false, error: '当前不在作品页：先「开始刷」或打开一条作品' }
+    const { DY_COMMON } = await import(new URL('./douyinapi.js', import.meta.url).href)
+    const n = Math.max(1, Math.min(30, Number(count) || 20))
+    const cur = Math.max(0, Number(cursor) || 0)
+    const pathq = `/aweme/v1/web/comment/list/?${DY_COMMON}&aweme_id=${aid}&cursor=${cur}&count=${n}&item_type=0`
+    const r = await dy.apiXhr(pathq)
+    if (!r.ok) return { ok: false, error: r.error || '评论读不到' }
+    const j = r.body || {}
+    const raw = Array.isArray(j.comments) ? j.comments : []
+    const comments = raw.map((c) => ({
+      cid: String(c.cid || ''),
+      text: String(c.text || '').replace(/\s+/g, ' ').trim().slice(0, 200),
+      digg: Number(c.digg_count) || 0,
+      user: String((c.user && c.user.nickname) || ''),
+      at: Number(c.create_time) || 0,
+    })).filter((c) => c.text).sort((a, b) => b.digg - a.digg)
+    return { ok: true, aid, total: Number(j.total) || raw.length, hasMore: Boolean(j.has_more), comments }
   }
 
   /* 抖音「自动往下刷」（1.33.7）。
@@ -4089,17 +4113,32 @@ export function apply(ctx) {
             await dy.shutdown()
             return sendJson(res, 200, { ok: true, stopped: true })
           }
+          if (sub === 'comments') {
+            // 读当前作品的热评（只读；视频页里 XHR，由页面自己的 SDK 签名）
+            if (!dy.alive) return sendJson(res, 200, { ok: false, error: '抖音浏览器还没开：先「开始刷」' })
+            const snap = await dy.snapshot()
+            return sendJson(res, 200, await dyCommentList(dy, snap, { count: body.count, cursor: body.cursor }))
+          }
           if (sub === 'comment') {
             // 用刚抓到的画面帧写评论，不需要用户再截图
             const raw = await dy.recentFrames(Math.max(1, Math.min(5, Number(body.frames) || 3)))
             if (!raw.length) return sendJson(res, 200, { ok: false, error: '还没抓到画面：先让它播一下' })
             const snap = await dy.snapshot()
+            // 热评当证据（只读）：挑高赞前 5 条，喂给模型时明确「别照抄」
+            let hot = ''
+            try {
+              const cs = await dyCommentList(dy, snap, { count: 20 })
+              if (cs.ok && cs.comments.length) {
+                hot = '热评（只当理解视频/观众关注点的证据，不要照抄、不要模仿口吻）：' +
+                  cs.comments.slice(0, 5).map((c) => `${c.user ? c.user + '：' : ''}${c.text.slice(0, 60)}（赞${c.digg}）`).join('；')
+              }
+            } catch {}
             const paths = await writeDataUrls(raw.map((b) => 'data:image/jpeg;base64,' + b), 'dy')
             const out = await runClipComment({
               state, llm, attachments, route: currentRoute(),
               platform: 'douyin',
               title: String(body.title || snap?.title || '').slice(0, 120),
-              hint: [snap?.author ? `作者：${snap.author}` : '', String(body.hint || '')].filter(Boolean).join(' '),
+              hint: [snap?.author ? `作者：${snap.author}` : '', String(body.hint || ''), hot].filter(Boolean).join(' '),
               paths,
             })
             if (out.ok) {
