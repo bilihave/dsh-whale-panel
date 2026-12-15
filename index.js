@@ -3103,6 +3103,10 @@ export function apply(ctx) {
   let dySession = null
   let dyAdvancing = false
   let dyLast = { url: '', t: 0 } // 上一拍的进度，用来识别「播完自己从头重放」
+  // v1.33.17：从 feed/热榜只读接口拉来的候选（内存里，不落盘）；dySeen 记住本轮点开过的 id
+  let dyQueue = { at: 0, items: [], total: 0, meta: [], dropped: null }
+  let dyQueueBusy = false
+  const dySeen = new Set()
   const ensureDy = async () => {
     if (dySession) return dySession
     const { DouyinCdp } = await import(new URL('./douyincdp.js', import.meta.url).href)
@@ -3114,6 +3118,97 @@ export function apply(ctx) {
       headed: Boolean(st.dyVisible),
     })
     return dySession
+  }
+
+  /* ---- 抖音候选队列（v1.33.17，借鉴 dsh-douyin-scroll 的选片思路） ----
+   * 只读接口 feed×3 + 热榜 → 硬筛（无文案/太短/短且少评）→ 互动比值排序 → 取前几条。
+   * 只借它的「先挑再看」；画面/进度/评论仍然走 CDP 看真实视频（我们自己的长处）。
+   * 接口不需要签名（Cookie + UA 就能通，2026-12-15 实测）。 */
+  const dyCookieFrom = (cs) => (cs || [])
+    .filter((c) => /(^|\.)douyin\.com$/.test(String(c.domain || '')))
+    .map((c) => `${c.name}=${c.value}`).join('; ')
+  const dyKnownIds = (state) => {
+    const set = new Set()
+    for (const h of state?.dyHistory || []) {
+      const m = String(h?.url || '').match(/\/video\/(\d{15,22})/)
+      if (m) set.add(m[1])
+    }
+    for (const id of dySeen) set.add(id)
+    return set
+  }
+  const dyQueueFill = async (state) => {
+    if (dyQueueBusy) return { ok: false, error: '正在拉候选' }
+    dyQueueBusy = true
+    try {
+      await ensureDy()
+      await dySession.ensure()
+      const cs = await dySession.cookies()
+      if (!cs.some((c) => /^sessionid/.test(c.name))) {
+        return { ok: false, error: '抖音还没登录：先扫码登录，再从候选里挑' }
+      }
+      const { fetchDouyinCandidates } = await import(new URL('./douyinapi.js', import.meta.url).href)
+      const r = await fetchDouyinCandidates(dyCookieFrom(cs))
+      if (!r.ok) return { ok: false, error: r.error || '候选接口失败' }
+      const known = dyKnownIds(state)
+      const fresh = r.items.filter((x) => !known.has(x.id))
+      dyQueue = { at: Date.now(), items: fresh, total: r.total, meta: r.meta, dropped: r.dropped }
+      const d = r.dropped || {}
+      log('info', `抖音候选：${r.total} 条（feed×3 + 热榜），硬筛丢 ${d.no_desc || 0} 无文案 / ${d.too_short_video || 0} 太短 / ${d.short_and_quiet || 0} 短且少评，可用 ${fresh.length} 条`)
+      return { ok: true, count: fresh.length, total: r.total }
+    } catch (e) {
+      log('warn', `抖音候选接口失败：${e?.message || e}`)
+      return { ok: false, error: String(e?.message || e) }
+    } finally {
+      dyQueueBusy = false
+    }
+  }
+  const dyNextCandidate = async (state) => {
+    if (!dyQueue.items.length || Date.now() - dyQueue.at > 10 * 60_000) {
+      const f = await dyQueueFill(state)
+      if (!f.ok) return null
+    }
+    const known = dyKnownIds(state)
+    while (dyQueue.items.length) {
+      const c = dyQueue.items.shift()
+      if (!c || dySeen.has(c.id) || known.has(c.id)) continue
+      dySeen.add(c.id)
+      return c
+    }
+    return null
+  }
+  const dySetCurrent = (state, snap, url, cand) => {
+    const id = (String(url || snap?.url || '').match(/\/video\/(\d{15,22})/) || [])[1] || (cand?.id || '')
+    const prev = state.dy && String(state.dy.awemeId || '') === id ? state.dy : null
+    state.dy = {
+      awemeId: id,
+      url: url || snap?.url || '',
+      title: String(snap?.title || cand?.desc || '').slice(0, 160),
+      author: String(snap?.author || cand?.author || ''),
+      at: Date.now(),
+      ...(cand
+        ? { stats: { digg: cand.digg, comment: cand.comment, collect: cand.collect, share: cand.share, score: cand.score, durationS: cand.durationS, from: 'feed' } }
+        : (prev && prev.stats ? { stats: prev.stats } : {})),
+    }
+  }
+  /** 挑下一条：候选队列优先，不行再退回作品页右侧推荐 */
+  const dyAdvance = async (state) => {
+    const cand = await dyNextCandidate(state).catch(() => null)
+    if (cand) {
+      const r = await dySession.open(cand.url)
+      if (!r.error) {
+        dySetCurrent(state, r.snap, r.url, cand)
+        recordDy(state, r.snap, r.url)
+        return { moved: true, via: 'candidate', cand, snap: r.snap, url: r.url }
+      }
+      log('warn', `抖音候选打开失败（${cand.id}）：${r.error}`)
+    }
+    const r = await dySession.nextByRecommend()
+    if (r.moved) {
+      dySetCurrent(state, r.after, r.after?.url || '', null)
+      recordDy(state, r.after, r.after?.url || '')
+      return { moved: true, via: 'recommend', cand: null, snap: r.after, url: r.after?.url || '' }
+    }
+    return { moved: false, error: r.error || '', snap: r.after || null }
   }
 
   /* 抖音「自动往下刷」（1.33.7）。
@@ -3148,19 +3243,13 @@ export function apply(ctx) {
         log('info', `抖音：片尾（t=${v.t}/${v.d} ended=${v.ended} restarted=${restarted}）→ 翻下一条`)
         dyAdvancing = true
         try {
-          const r = await dySession.nextByRecommend()
-          log('info', `抖音翻页结果：moved=${r && r.moved} err=${(r && r.error) || ''} title=${String(r && r.after && r.after.title || '').slice(0, 20)}`)
-          if (r.moved) {
-            state.dy = {
-              awemeId: String(r.after?.url || '').match(/\/video\/(\d+)/)?.[1] || '',
-              url: r.after?.url || '',
-              title: r.after?.title || '', author: r.after?.author || '', at: Date.now(),
-            }
-            recordDy(state, r.after, r.after?.url || '')
+          const res = await dyAdvance(state)
+          log('info', `抖音翻页结果：moved=${res.moved} via=${res.via || '-'} err=${res.error || ''} title=${String(res.snap && res.snap.title || '').slice(0, 20)}`)
+          if (res.moved) {
             await saveState(state)
-            log('ok', `抖音看完，自动下一条：${String(r.after?.title || '').slice(0, 22)}（记录 ${(state.dyHistory || []).length} 条）`)
-          } else if (r.error) {
-            log('warn', `抖音自动下一条没成：${r.error}`)
+            log('ok', `抖音看完，自动下一条（${res.via === 'candidate' ? '候选' : '推荐'}）：${String(res.snap?.title || '').slice(0, 22)}（记录 ${(state.dyHistory || []).length} 条）`)
+          } else if (res.error) {
+            log('warn', `抖音自动下一条没成：${res.error}`)
           }
         } catch (e) {
           log('err', `抖音自动下一条异常：${e && e.message || e}`)
@@ -3896,24 +3985,38 @@ export function apply(ctx) {
             return ''
           }
           if (sub === 'start') {
-            // 「开始刷」：不用粘链接，自己找起点把视频打开并开始播（之后由看门狗自动翻）
+            // 「开始刷」：先按候选队列（feed/热榜只读接口 + 硬筛 + 互动排序）挑第一条；
+            // 没登录 / 接口失败 → 退回旧的起点（上次看的 / 兜底作品页）。
             dy.seedId = seedOf(state)
-            const ev = await dy.ensureVideo()
-            if (!ev.ok) return sendJson(res, 200, { ok: false, error: ev.error || '打不开起点视频' })
+            let started = null
+            try { started = await dyAdvance(state) } catch (e) { log('warn', `抖音开始刷走候选失败：${e?.message || e}`) }
+            if (!started || !started.moved) {
+              const ev = await dy.ensureVideo()
+              if (!ev.ok) return sendJson(res, 200, { ok: false, error: ev.error || '打不开起点视频' })
+              dySetCurrent(state, ev.snap, ev.snap?.url || '', null)
+              recordDy(state, ev.snap, ev.snap?.url || '')
+              started = { moved: true, snap: ev.snap, via: 'seed' }
+            }
             await dy.play(true)
             state.platform = 'douyin'
             state.runningSince = 0
             state.nextRunAt = 0
-            recordDy(state, ev.snap, ev.snap?.url || '')
             await saveState(state)
-            return sendJson(res, 200, { ok: true, snap: await dy.snapshot(), state: publicView(state) })
+            return sendJson(res, 200, {
+              ok: true, snap: await dy.snapshot(), state: publicView(state),
+              via: started.via || '', queue: { count: dyQueue.items.length, total: dyQueue.total },
+            })
           }
           if (sub === 'status') {
             const snap = dy.alive ? await dy.snapshot() : null
             const ls = dy.alive ? await dy.loginState() : { loggedIn: false }
+            const curId = (String(snap?.url || '').match(/\/video\/(\d{15,22})/) || [])[1] || ''
+            const stats = curId && String(state.dy?.awemeId || '') === curId ? (state.dy.stats || null) : null
             return sendJson(res, 200, {
               ok: true, alive: dy.alive, version: dy.version, loggedIn: Boolean(ls.loggedIn),
               cast: dy.casting, frames: dy.frames.length, snap,
+              queue: { count: dyQueue.items.length, total: dyQueue.total, at: dyQueue.at },
+              stats,
             })
           }
           if (sub === 'frame') {
@@ -3942,13 +4045,12 @@ export function apply(ctx) {
             return sendJson(res, 200, { ok: true })
           }
           if (sub === 'next') {
-            // 手动点「下一条」：按作品页右侧的推荐列表走（跟自动那套同一个方法）
-            const r = await dy.nextByRecommend()
-            if (r.moved) {
-              recordDy(state, r.after, r.after?.url || '')
-              await saveState(state)
-            }
-            return sendJson(res, 200, { ok: r.moved, error: r.error || '', snap: r.after || null })
+            // 手动点「下一条」：候选队列优先，不行再退回右侧推荐（跟自动那套同一个 dyAdvance）
+            const res2 = await dyAdvance(state)
+            if (res2.moved) await saveState(state)
+            return sendJson(res, 200, {
+              ok: res2.moved, error: res2.error || '', snap: res2.snap || null, via: res2.via || '',
+            })
           }
           if (sub === 'auto') {
             state.dyAuto = body.on !== false

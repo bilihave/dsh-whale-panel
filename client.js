@@ -329,6 +329,9 @@ window.__ModuleLoader__.load({
       const [note, setNote] = useState('')
       const [text, setText] = useState('')
       const [pick, setPick] = useState([])
+      // 候选池（feed/热榜只读接口挑出来的）与当前视频的互动数据
+      const [queue, setQueue] = useState(null)
+      const [stats, setStats] = useState(null)
       const seq = useRef(0)
       const tick = useRef(0)
       const aliveRef = useRef(false)
@@ -370,6 +373,8 @@ window.__ModuleLoader__.load({
               setAlive(Boolean(s.alive))
               setLoggedIn(Boolean(s.loggedIn))
               if (s.snap) setSnap(s.snap)
+              if (s.queue) setQueue(s.queue)
+              setStats(s.stats || null)
               if (!s.alive) return
             }
             if (!aliveRef.current) return
@@ -439,7 +444,9 @@ window.__ModuleLoader__.load({
           if (d.snap) setSnap(d.snap)
           aliveRef.current = true
           setAlive(true)
-          setNote('开始刷了 · 看完自动下一条')
+          setNote(d.via === 'candidate'
+            ? '开始刷了 · 从候选池里挑了排序最高的一条（太短 / 没文案的已跳过）'
+            : '开始刷了 · 看完自动下一条')
           // 若状态里已拿到登录态，这里顺手刷一下；没有就等下一次 status 轮询
           call('state').catch(() => {})
         }
@@ -538,6 +545,12 @@ window.__ModuleLoader__.load({
       const t = Number(v?.t || 0)
       const dur = Number(v?.d || 0)
       const ratio = dur > 0 ? Math.min(1, t / dur) : 0
+      const fmtCnt = (n) => {
+        const x = Number(n) || 0
+        if (x >= 1e8) return (x / 1e8).toFixed(1) + '亿'
+        if (x >= 1e4) return (x / 1e4).toFixed(1) + '万'
+        return String(Math.round(x))
+      }
 
       const monitorPage = h('div', { style: { display: 'grid', gap: 8 } },
         h('div', { style: css.card2 },
@@ -575,6 +588,14 @@ window.__ModuleLoader__.load({
           snap?.verify
             ? h('div', { style: { ...css.meta, color: AMBER } },
                 '抖音要求身份验证：点「显示窗口」，在弹出来的浏览器里按提示完成，然后点「隐藏窗口」。')
+            : null,
+          queue && queue.total
+            ? h('div', { style: css.faint },
+                `候选池：${queue.count} 条未看 / 合格 ${queue.total} 条（feed + 热榜，已按互动排序）`)
+            : null,
+          stats
+            ? h('div', { style: css.faint },
+                `赞 ${fmtCnt(stats.digg)} · 评 ${fmtCnt(stats.comment)} · 藏 ${fmtCnt(stats.collect)} · 转 ${fmtCnt(stats.share)} · 排序分 ${fmtCnt(stats.score)}`)
             : null,
           // 想指定某条作品时才用这里（可选）
           h('div', { style: { display: 'flex', gap: 6 } },
