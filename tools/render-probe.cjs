@@ -59,6 +59,14 @@ const FULL = {
     text: '画面里那个转身真的绝了', auto: true, atName: 'demo-owner', mention: '@demo-owner 这个想让你看看',
   }],
   dyHistory: [{ url: 'https://www.douyin.com/video/1', title: '抖音看过的', author: 'UP3', at: new Date(now - 120000).toISOString() }],
+  // B站私信回复（1.33.24）
+  dmReplyOn: true, dmOtherChance: 0.6, dmOtherDailyCap: 10,
+  dmMasterToday: 2, dmOtherToday: 3, dmSince: now - 3600,
+  dmSeen: [], dmLastSeq: {}, dmRetry: {},
+  dmLog: [
+    { key: 'dm1', at: now - 60000, uid: '10000', master: true, text: '收到啦，我在。' },
+    { key: 'dm2', at: now - 120000, uid: '12345', master: false, text: '看到了，谢谢你的消息。' },
+  ],
 }
 const CAP = { ...FULL, commentedToday: 10, commentDailyCap: 10, nextRunAt: now + 3_600_000, capBlockedDay: '2026-10-29' }
 const PAUSED = { ...FULL, paused: true, runningSince: 0, nextRunAt: 0 }

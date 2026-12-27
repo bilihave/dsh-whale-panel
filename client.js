@@ -1854,6 +1854,16 @@ window.__ModuleLoader__.load({
 
       /* ---------------- 运行页 ---------------- */
 
+      const checkDm = async () => {
+        setBusy('dm')
+        try {
+          const r = await call('dm.poll')
+          if (r?.ok === false) setNote(r.error || '私信检查失败')
+          else if (typeof r?.skipped === 'string') setNote(`私信：${r.skipped}`)
+          else setNote(`私信：回了 ${r?.replied || 0} 条（主人 ${r?.masterReplied || 0} / 别人 ${r?.otherReplied || 0}）${r?.deferred ? `，${r.deferred} 条等下一拍` : ''}`)
+        } catch (e) { setNote(String(e.message || e)) } finally { setBusy('') }
+      }
+
       const runPage = h('div', { style: { display: 'grid', gap: 8 } },
         h('div', { style: css.card2 },
           h('div', { style: css.secTitle }, '账号（B站）'),
@@ -2226,6 +2236,53 @@ window.__ModuleLoader__.load({
           }),
           h('span', { style: css.faint },
             '每轮选片里，跟你的兴趣不沾边的占多少；0% = 只看你爱看的，太高就会飘成见啥看啥'),
+        ),
+
+        h('div', { style: css.card2 },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+            h('span', { style: { ...css.secTitle, flex: 1 } }, '私信回复'),
+            h('span', { style: { ...css.faint, color: s.dmReplyOn ? C.accent : C.faint } },
+              s.dmReplyOn ? '已开启' : '已关闭'),
+            h(Switch, {
+              on: Boolean(s.dmReplyOn), C, title: '私信回复',
+              onChange: () => patch({ dmReplyOn: !s.dmReplyOn }),
+            }),
+          ),
+          s.dmReplyOn
+            ? h('div', { style: { display: 'grid', gap: 6 } },
+                h('span', { style: css.faint },
+                  s.masterUid
+                    ? `主人号 ${s.masterName || s.masterUid} 的私信必回；别人的私信每条按概率回。`
+                    : '还没填主人号 UID（去「学习」页「主人号 · 公开学习」填）—— 现在没有“必回”对象，别人仍按概率回。'),
+                h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+                  h('span', { style: { ...css.label, flex: 1 } }, '别人的私信回复概率'),
+                  h('span', { style: { ...css.meta, color: C.accent } },
+                    `${Math.round((s.dmOtherChance ?? 0.5) * 100)}%`),
+                ),
+                h('input', {
+                  type: 'range', min: 0, max: 100, step: 5,
+                  style: { width: '100%', accentColor: C.accent },
+                  value: Math.round((s.dmOtherChance ?? 0.5) * 100),
+                  onChange: (e) => patch({ dmOtherChance: Number(e.target.value) / 100 }),
+                }),
+                h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
+                  h('span', { style: { ...css.faint, flex: 1 } },
+                    `今日：主人 ${s.dmMasterToday || 0} 条 · 别人 ${s.dmOtherToday || 0} / ${s.dmOtherDailyCap ?? 20} 条`),
+                  h('span', { style: css.label }, '别人每天最多'),
+                  numField('dmOtherDailyCap', s.dmOtherDailyCap ?? 20, { min: 0, max: 200, step: 1, width: 60 }),
+                ),
+                h('span', { style: css.faint },
+                  '只回开启后的新私信；每条单独掷一次骰子；系统通知、自动回复 / AI 发来的不接。主人消息不占别人的每日上限，也计入今日 token。'),
+                h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' } },
+                  h('button', {
+                    style: { ...css.btn, fontSize: 10.5, padding: '2px 7px' },
+                    disabled: busy === 'dm', onClick: checkDm,
+                  }, busy === 'dm' ? '检查中…' : '立刻查一次'),
+                  h('span', { style: css.faint }, 'B站模式下每 15 秒自动检查一次'),
+                ),
+              )
+            : h('span', { style: css.faint },
+                '关闭时不会检查私信，也不会自动回。开启后只回新私信；主人必回，别人按概率回。'),
         ),
 
         h('button', { style: css.primary, disabled: busy === 'run', onClick: run },
@@ -2629,6 +2686,42 @@ window.__ModuleLoader__.load({
                 )),
               )
             : h('div', { style: css.empty }, '还没看过——它开跑之后这里会一条条记下来'),
+        ),
+        h('div', { style: css.card2 },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
+            h('span', { style: { ...css.secTitle, flex: 1 } }, '私信回复'),
+            h('span', { style: css.faint },
+              `今日：主人 ${s.dmMasterToday || 0} · 别人 ${s.dmOtherToday || 0}${s.dmReplyOn ? ' · 已开启' : ' · 已关闭'}`),
+          ),
+          h('span', { style: css.faint },
+            '只记它已经发出去的私信回复（不存对方消息原文）；打开上方的「私信回复」开关后，只回开启后的新私信。'),
+          (s.dmLog || []).length
+            ? h('div', { style: { display: 'grid', gap: 4, marginTop: 4 } },
+                (s.dmLog || []).slice(0, 12).map((d) => h('div', {
+                  key: d.key || d.at,
+                  style: {
+                    display: 'flex', gap: 6, alignItems: 'center',
+                    padding: '5px 8px', borderRadius: 9,
+                    border: `1px solid ${C.line}`, background: C.soft,
+                  },
+                },
+                  h('span', {
+                    style: {
+                      ...css.pill, flexShrink: 0, fontSize: 10,
+                      color: d.master ? C.accent : C.ink,
+                      background: d.master ? rgba(C.accent, 0.1) : undefined,
+                      borderColor: d.master ? rgba(C.accent, 0.26) : undefined,
+                    },
+                  }, d.master ? '主人' : '网友'),
+                  h('span', {
+                    style: { flex: 1, fontSize: 11.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+                    title: String(d.text || ''),
+                  }, String(d.text || '').slice(0, 60)),
+                  h('span', { style: css.faint },
+                    new Date(d.at).toLocaleTimeString('zh-CN', { hour12: false })),
+                )),
+              )
+            : h('div', { style: css.empty }, '还没回过私信'),
         ),
         h('div', { style: css.card2 },
           h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },

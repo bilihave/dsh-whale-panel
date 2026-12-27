@@ -147,6 +147,22 @@ const DEFAULT_STATE = {
   replyChance: 0.5,
   /** 已经接过的回复 rpid，避免重复 */
   repliedRpids: [],
+  /** 私信回复（1.33.24）：只回开启后的新私信；主人必回，别人按概率回 */
+  dmReplyOn: false,
+  dmOtherChance: 0.5,
+  dmOtherDailyCap: 20,
+  dmMasterToday: 0,
+  dmOtherToday: 0,
+  /** 开始监听私信的时间（秒）：早于它的历史私信不回 */
+  dmSince: 0,
+  /** 已处理的私信，key = talker:msg_seqno，避免重复回 */
+  dmSeen: [],
+  /** 每个会话处理到的最后 seqno（原样存字符串） */
+  dmLastSeq: {},
+  /** 失败的私信 key -> 失败次数（最多试 3 次） */
+  dmRetry: {},
+  /** 最近的私信回复（只记发出的回复，不存对方消息原文） */
+  dmLog: [],
   /** 自动巡航：定时自己跑一轮，不需要点按钮 */
   autoRun: false,
   /** 兼容旧字段（分钟），新逻辑用 cruiseGapSec */
@@ -229,6 +245,8 @@ async function loadState() {
         state.runsToday = 0
         state.commentedToday = 0
         state.dyCommentsToday = 0
+        state.dmMasterToday = 0
+        state.dmOtherToday = 0
         state.tokensUsedToday = 0
         state.tokensUsedThisRun = 0
         state.exhausted = false
@@ -1706,6 +1724,495 @@ async function runReplyFlow(state, llm, route) {
     }
   }
   return { skipped: '没有新回复' }
+}
+
+/* ---------------- B站私信回复（1.33.24） ----------------
+ * 明确口径：只做当前登录的 B站 发言号收件箱。
+ *   - 主人号（运行页填的 masterUid）发来的私信「必回」；
+ *   - 别人发来的私信，每条按概率回（受每日上限约束）；
+ *   - 只处理开启之后的**新**私信，不回历史；
+ *   - 系统通知 / 自动回复 / AI 发来的不进（否则会和别的机器人互刷）；
+ *   - 成功回复会记进今日 token 消耗（主人不受每日上限限制）。
+ * 回复内容由当前模型生成，失败时用一句安全模板兜底；模型不可用时主人也照样能收到回复。
+ */
+const DM_NON_HUMAN_SOURCES = new Set([5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19])
+const DM_MAX_PER_POLL = 2          // 一次检查最多发几条，避免瞬间刷屏
+const DM_MAX_PER_MINUTE = 5        // 账号级保护：60 秒内最多发 5 条，别把发言号送进风控
+const DM_MAX_RETRY = 3
+const DM_SEEN_MAX = 500
+const DM_LOG_MAX = 20
+const DM_SPAM_RE = /(?:加(?:我|个)?(?:微信|vx|v信|qq|扣扣)|刷单|返利|兼职|日结|贷款|博彩|裸聊|约炮|代开发票|加微)/i
+const DM_SENSITIVE_REPLY = '这个话题我不太聊，换个话题吧。'
+let dmBusy = false
+let dmLastErrorText = ''
+let dmLastErrorAt = 0
+const dmSeenMem = new Set()
+let dmSendTimes = []
+
+function dmKey(talker, msg) {
+  return `${String(talker)}:${String(msg?.msg_seqno ?? msg?.msg_key ?? '')}`
+}
+
+function dmParseContent(msg) {
+  try {
+    const parsed = JSON.parse(String(msg?.content || ''))
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+/** 把一条私信压成可读描述；不把图片地址 / URL / 原始 JSON 交给模型 */
+function dmDescribe(msg) {
+  const c = dmParseContent(msg)
+  const type = Number(msg?.msg_type) || 0
+  if (type === 1) {
+    const raw = String(msg?.content || '')
+    const text = String(c.content ?? c.text ?? (raw.trimStart().startsWith('{') ? '' : raw)).trim()
+    return { kind: 'text', text }
+  }
+  if (type === 2) return { kind: 'image', text: '对方发来一张图片（内容不可读）' }
+  if (type === 6) return { kind: 'sticker', text: '对方发来一个表情' }
+  if (type === 7) {
+    const title = String(c.title || c.headline || c.desc || '').slice(0, 80)
+    const kind = Number(c.source) === 5 ? '视频' : '内容'
+    return { kind: 'share', text: `对方分享了一个${kind}${title ? '：' + title : ''}` }
+  }
+  if (type === 11) {
+    const title = String(c.title || c.desc || '').slice(0, 80)
+    return { kind: 'share', text: `对方分享了一个视频${title ? '：' + title : ''}` }
+  }
+  return { kind: 'other', text: `对方发来一条消息（类型 ${type}，内容不可读）` }
+}
+
+function dmSeenKey(state, key) {
+  return dmSeenMem.has(key) || (Array.isArray(state?.dmSeen) && state.dmSeen.includes(key))
+}
+
+function dmMarkSeen(state, key) {
+  if (!key) return
+  dmSeenMem.add(key)
+  const list = Array.isArray(state.dmSeen) ? state.dmSeen : []
+  state.dmSeen = [key, ...list.filter((x) => x !== key)].slice(0, DM_SEEN_MAX)
+  if (state.dmRetry && Object.prototype.hasOwnProperty.call(state.dmRetry, key)) {
+    const retryMap = { ...state.dmRetry }
+    delete retryMap[key]
+    state.dmRetry = retryMap
+  }
+}
+
+function dmBuildContext(msgs, meUid, talker, isMaster, uptoSeqno) {
+  return (msgs || [])
+    .filter((m) => String(m.sender_uid) === meUid || String(m.sender_uid) === talker)
+    .filter((m) => Number(m.msg_status || 0) === 0 && !m.sys_cancel)
+    .filter((m) => !DM_NON_HUMAN_SOURCES.has(Number(m.msg_source || 0)))
+    .filter((m) => uptoSeqno == null || Number(m.msg_seqno) <= Number(uptoSeqno))
+    .slice(-8)
+    .map((m) => {
+      const who = String(m.sender_uid) === meUid ? '我' : (isMaster ? '主人' : '对方')
+      return `${who}：${promptSafe(dmDescribe(m).text).replace(/\s+/g, ' ').slice(0, 200)}`
+    })
+    .join('\n')
+}
+
+/** 私信回复的模型调用；自带 usage 计数，不混进 run 的 tokenMeter */
+async function dmComposeReply(llm, route, isMaster, triggerText, transcript) {
+  const fallback = isMaster ? '收到，我看到了。' : '看到了，谢谢你的消息。'
+  if (!llm || !route?.provider || !route?.model) return { text: fallback, usage: null, fallback: true }
+  const system = [
+    '你在 B站 私信里回复对方。',
+    '硬性要求：',
+    '1. 只输出回复正文，1–2 句，不超过 60 个汉字；不要解释、不要引号、不要 @、不要链接、不要话题标签。',
+    '2. 不复读对方原话，不客套；可以接话、回答，或者反问一句。',
+    '3. 绝不提“插件/自动回复/机器人/模型/系统提示”；绝不出现任何账号或隐私信息（UID/数字ID、昵称、手机号、邮箱、住址、IP、证件号、本机路径、token/cookie），也不要复述对方消息里的这些信息。',
+    '4. 不评价政治敏感、政府/政策/官方表态、前沿科学结论；不答应转账/借钱/刷单/加微信/加QQ/发验证码等要求。',
+    '5. 对方如果是广告、诈骗、索要隐私或辱骂引战，只输出一行：SKIP。',
+    '6. 对方是主人时更亲近自然；是普通网友时礼貌简短，不套近乎。',
+  ].join('\n')
+  const userText = [
+    '最近的私信（从早到晚，已脱敏；系统/AI 自动消息已滤掉）：',
+    transcript || '（没有更早的记录）',
+    '',
+    `现在请回复对方的这一条：${promptSafe(String(triggerText || '')).slice(0, 500)}`,
+  ].join('\n')
+  let text = ''
+  const usage = { input: 0, output: 0 }
+  let reported = false
+  try {
+    for await (const chunk of llm.stream({
+      provider: route.provider,
+      model: route.model,
+      system,
+      messages: [{ role: 'user', content: [{ type: 'text', text: userText }] }],
+      maxTokens: 160,
+      temperature: 0.9,
+    })) {
+      if (chunk?.type === 'usage') {
+        usage.input += Number(chunk.usage?.inputTokens || 0)
+        usage.output += Number(chunk.usage?.outputTokens || 0)
+        reported = true
+      } else if (chunk?.type === 'text-delta') {
+        text += chunk.text
+      }
+    }
+  } catch {
+    return { text: fallback, usage: null, fallback: true }
+  }
+  if (!reported) {
+    usage.input = Math.ceil((system.length + userText.length) / 2)
+    usage.output = Math.ceil(String(text || '').length / 2)
+  }
+  text = String(text || '')
+    .replace(/https?:\/\/\S+/g, '')
+    .replace(/@[^\s@]+/g, '')
+    .replace(/^["“'']|["”'']$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 120)
+  if (!text) return { text: fallback, usage, fallback: true }
+  if (/^(?:skip|空|无)$/i.test(text)) return { text: '', usage, skip: true }
+  if (scrubPrivate(text).hits.length) return { text: fallback, usage, fallback: true }
+  if (noCommentScope(text).blocked) return { text: DM_SENSITIVE_REPLY, usage, fallback: true }
+  return { text, usage }
+}
+
+function addDmTokenCost(state, usage) {
+  if (!usage) return
+  const total = Number(usage.input || 0) + Number(usage.output || 0)
+  if (!total) return
+  state.tokensUsedToday = Number(state.tokensUsedToday || 0) + total
+  const info = priceInfo(state)
+  const mixed = Number(state.priceInput ?? 2) * 0.3 + Number(state.priceOutput ?? 8) * 0.7
+  state.spentToday = Number((Number(state.tokensUsedToday || 0) * mixed * info.factor / 1e6).toFixed(4))
+}
+
+function dmErrorText(code, message) {
+  if (code === -101) return '登录态失效，重新扫码'
+  if (code === -412) return '触发风控（-412），稍后再试'
+  if (code === 21020) return '发私信太快了，稍后再试'
+  if (code === 21046) return '发私信太频繁，已暂时被限制（24 小时后再试）'
+  if (code === 21047) return '对方主动回复/关注前最多发一条，先不追发'
+  if (code === 25003) return '对方隐私设置，不能发私信'
+  if (code === 21015) return '账号未绑定手机号，不能发私信'
+  return message || `code ${code}`
+}
+
+async function dmGetSessions(state) {
+  const qs = new URLSearchParams({
+    session_type: '4', group_fold: '0', unfollow_fold: '0', sort_rule: '2',
+    size: '50', build: '0', mobi_app: 'web',
+  })
+  const j = await getJson(`https://api.vc.bilibili.com/session_svr/v1/session_svr/get_sessions?${qs}`, state.cookies)
+  if (j?.code !== 0) throw new Error(dmErrorText(j?.code, j?.message))
+  return Array.isArray(j?.data?.session_list) ? j.data.session_list : []
+}
+
+async function dmGetMessages(state, talker) {
+  const qs = new URLSearchParams({
+    talker_id: String(talker), session_type: '1', size: '200',
+    sender_device_id: '1', build: '0', mobi_app: 'web',
+  })
+  const j = await getJson(`https://api.vc.bilibili.com/svr_sync/v1/svr_sync/fetch_session_msgs?${qs}`, state.cookies)
+  if (j?.code !== 0) throw new Error(dmErrorText(j?.code, j?.message))
+  const list = Array.isArray(j?.data?.messages) ? j.data.messages : []
+  return list.slice().sort((a, b) => Number(a.msg_seqno || 0) - Number(b.msg_seqno || 0))
+}
+
+/** 发送私信正文。发送接口需要 WBI 签名（实测 self 目标返回 21026，说明签名/格式已通过）。 */
+async function dmSendText(state, talker, text) {
+  const jct = String(state.cookies?.bili_jct || '')
+  if (!jct) throw new Error('缺少 bili_jct，重新扫码登录')
+  const uid = String(state.accountUid || '')
+  if (!uid) throw new Error('缺少发言号 UID，重新扫码登录')
+  const mk = await mixinKey()
+  const devId = crypto.randomUUID()
+  const qs = signQuery({
+    w_sender_uid: uid,
+    w_receiver_id: String(talker),
+    w_dev_id: devId,
+  }, mk)
+  const form = new URLSearchParams()
+  form.set('msg[sender_uid]', uid)
+  form.set('msg[receiver_id]', String(talker))
+  form.set('msg[receiver_type]', '1')
+  form.set('msg[msg_type]', '1')
+  form.set('msg[msg_status]', '0')
+  form.set('msg[dev_id]', devId)
+  form.set('msg[timestamp]', String(Math.floor(Date.now() / 1000)))
+  form.set('msg[new_face_version]', '1')
+  form.set('msg[content]', JSON.stringify({ content: text }))
+  form.set('csrf_token', jct)
+  form.set('csrf', jct)
+  form.set('build', '0')
+  form.set('mobi_app', 'web')
+  const cookieStr = Object.entries(state.cookies).map(([k, v]) => `${k}=${v}`).join('; ')
+  const anon = await anonCookies()
+  const headers = {
+    'user-agent': UA,
+    origin: 'https://www.bilibili.com',
+    referer: 'https://www.bilibili.com/',
+    accept: 'application/json, text/plain, */*',
+    'accept-language': 'zh-CN,zh;q=0.9',
+    'content-type': 'application/x-www-form-urlencoded',
+    cookie: anon ? `${cookieStr}; ${anon}` : cookieStr,
+  }
+  let res
+  try {
+    res = await fetch(`https://api.vc.bilibili.com/web_im/v1/web_im/send_msg?${qs}`, {
+      method: 'POST', headers, body: form.toString(), signal: AbortSignal.timeout(15000),
+    })
+  } catch (error) {
+    throw new Error(error?.name === 'TimeoutError' || error?.name === 'AbortError'
+      ? 'B站 接口超时'
+      : `网络错误：${error?.message || error}`)
+  }
+  const raw = await res.text()
+  if (raw.trimStart().startsWith('<')) throw new Error('被 B站 风控拦了（HTML 拦截页），稍后再试')
+  let j = null
+  try { j = JSON.parse(raw) } catch { throw new Error('接口返回非 JSON') }
+  if (j?.code !== 0) throw new Error(dmErrorText(j?.code, j?.message))
+  return j?.data || {}
+}
+
+function dmHumanSource(msg) {
+  return !DM_NON_HUMAN_SOURCES.has(Number(msg?.msg_source || 0))
+}
+
+/** 一次私信检查。开启、暂停、平台、登录、正在刷片的判定都在这里。 */
+async function dmPoll(state, llm, route) {
+  if (dmBusy) return { skipped: '上一次私信检查还没结束' }
+  if (!state.dmReplyOn) return { skipped: '私信回复没开' }
+  if (state.paused) return { skipped: '总开关关着' }
+  if (state.platform === 'douyin') return { skipped: '抖音模式下不查 B站 私信' }
+  if (!logged(state.cookies)) return { skipped: '发言号没登录' }
+  const runSince = Math.max(Number(state.runningSince || 0), Number(runLock.busySince || 0))
+  if (runSince && Date.now() - runSince < 6 * 60_000) return { skipped: '正在跑一轮，稍后再查私信' }
+  const meUid = String(state.accountUid || '').trim()
+  if (!meUid) return { error: '缺少发言号 UID，重新扫码登录' }
+  if (!Number(state.dmSince || 0)) {
+    state.dmSince = Math.floor(Date.now() / 1000) - 5
+    await saveState(state)
+    log('info', '私信回复：从此刻起监听新私信（不回历史）')
+    return { skipped: '已开始监听新私信', since: state.dmSince }
+  }
+
+  dmBusy = true
+  let examined = 0
+  let replied = 0
+  let skipped = 0
+  let errors = 0
+  let masterReplied = 0
+  let otherReplied = 0
+  let deferred = 0
+  let abort = false
+  try {
+    const since = Number(state.dmSince)
+    const master = String(state.masterUid || '').trim()
+    const chance = Math.min(1, Math.max(0, Number(state.dmOtherChance ?? 0.5)))
+    const cap = Math.max(0, Number(state.dmOtherDailyCap ?? 20))
+    const sessions = await dmGetSessions(state)
+
+    for (const s of sessions) {
+      if (replied >= DM_MAX_PER_POLL || abort) break
+      if (!s || Number(s.session_type) !== 1 || Number(s.system_msg_type || 0) !== 0) continue
+      const talker = String(s.talker_id || '')
+      if (!talker || talker === meUid) continue
+      const last = s.last_msg
+      if (!last || String(last.sender_uid) !== talker) continue
+      if (Number(last.timestamp || 0) < since) continue
+      const prevHandled = String((state.dmLastSeq || {})[talker] || '')
+      if (prevHandled && Number(last.msg_seqno || 0) <= Number(prevHandled)) continue
+
+      let msgs
+      try {
+        msgs = await dmGetMessages(state, talker)
+      } catch (error) {
+        errors += 1
+        const msg = String(error?.message || error)
+        if (msg !== dmLastErrorText || Date.now() - dmLastErrorAt > 5 * 60_000) {
+          dmLastErrorText = msg
+          dmLastErrorAt = Date.now()
+          log('warn', `私信检查失败：${msg}`)
+        }
+        if (/登录态失效|风控|-412/.test(msg)) abort = true
+        continue
+      }
+      const fresh = msgs
+        .filter((m) => String(m.sender_uid) === talker)
+        .filter((m) => Number(m.timestamp || 0) >= since)
+        .filter((m) => Number(m.msg_status || 0) === 0 && !m.sys_cancel)
+        .filter((m) => !dmSeenKey(state, dmKey(talker, m)))
+      if (!fresh.length) {
+        const lastSeq = String(last.msg_seqno ?? '')
+        if (lastSeq && Number(lastSeq) > Number(prevHandled || 0)) {
+          state.dmLastSeq = { ...(state.dmLastSeq || {}), [talker]: lastSeq }
+          await saveState(state)
+        }
+        continue
+      }
+      if (!master) {
+        // 没填主人号时，所有消息都当“别人”；提醒一次，但不阻塞别人的概率回复
+        if (!dmLastErrorText || !/没填主人号/.test(dmLastErrorText)) {
+          dmLastErrorText = '没填主人号 UID：主人必回暂不可用，所有私信按别人概率回'
+          dmLastErrorAt = Date.now()
+          log('warn', dmLastErrorText)
+        }
+      }
+      let lastHandled = prevHandled
+      for (const msg of fresh) {
+        if (replied >= DM_MAX_PER_POLL) { deferred += 1; break }
+        const key = dmKey(talker, msg)
+        if (dmSeenKey(state, key)) continue
+        examined += 1
+        if (Number(msg.msg_type) === 5 || !dmHumanSource(msg)) {
+          dmMarkSeen(state, key)
+          lastHandled = String(msg.msg_seqno ?? '')
+          skipped += 1
+          state.dmLastSeq = { ...(state.dmLastSeq || {}), [talker]: lastHandled }
+          continue
+        }
+        const isMaster = Boolean(master && talker === master)
+        const desc = dmDescribe(msg)
+        const trigger = String(desc.text || '').trim()
+        if (!trigger) {
+          dmMarkSeen(state, key)
+          lastHandled = String(msg.msg_seqno ?? '')
+          skipped += 1
+          state.dmLastSeq = { ...(state.dmLastSeq || {}), [talker]: lastHandled }
+          continue
+        }
+        // 三禁区沿用评论区口径：别人聊这些直接不回，主人发来只回一句不聊这个。
+        if (!isMaster && noCommentScope(trigger).blocked) {
+          dmMarkSeen(state, key)
+          lastHandled = String(msg.msg_seqno ?? '')
+          skipped += 1
+          state.dmLastSeq = { ...(state.dmLastSeq || {}), [talker]: lastHandled }
+          continue
+        }
+        const retrying = Number((state.dmRetry || {})[key] || 0) > 0
+        if (!isMaster) {
+          if (!retrying && Math.random() > chance) {
+            dmMarkSeen(state, key)
+            lastHandled = String(msg.msg_seqno ?? '')
+            skipped += 1
+            state.dmLastSeq = { ...(state.dmLastSeq || {}), [talker]: lastHandled }
+            continue
+          }
+          if (Number(state.dmOtherToday || 0) >= cap) {
+            dmMarkSeen(state, key)
+            lastHandled = String(msg.msg_seqno ?? '')
+            skipped += 1
+            state.dmLastSeq = { ...(state.dmLastSeq || {}), [talker]: lastHandled }
+            continue
+          }
+          if (DM_SPAM_RE.test(trigger)) {
+            dmMarkSeen(state, key)
+            lastHandled = String(msg.msg_seqno ?? '')
+            skipped += 1
+            state.dmLastSeq = { ...(state.dmLastSeq || {}), [talker]: lastHandled }
+            continue
+          }
+        }
+        // 账号级频率保护：短时间内要回的太多，先把没处理的留到下一拍（不标 seen，之后会重试）
+        dmSendTimes = dmSendTimes.filter((t) => Date.now() - t < 60_000)
+        if (dmSendTimes.length >= DM_MAX_PER_MINUTE) {
+          deferred += 1
+          break
+        }
+
+        let replyText = ''
+        try {
+          if (isMaster && noCommentScope(trigger).blocked) {
+            replyText = DM_SENSITIVE_REPLY
+          } else {
+            const transcript = dmBuildContext(msgs, meUid, talker, isMaster, msg.msg_seqno)
+            const gen = await dmComposeReply(llm, route, isMaster, trigger, transcript)
+            if (gen.usage) addDmTokenCost(state, gen.usage)
+            if (gen.skip) {
+              if (!isMaster) {
+                dmMarkSeen(state, key)
+                lastHandled = String(msg.msg_seqno ?? '')
+                skipped += 1
+                state.dmLastSeq = { ...(state.dmLastSeq || {}), [talker]: lastHandled }
+                continue
+              }
+              replyText = '收到，我看到了。'
+            } else {
+              replyText = gen.text
+            }
+          }
+          if (scrubPrivate(replyText).hits.length) replyText = isMaster ? '收到，我看到了。' : '看到了，谢谢你的消息。'
+          await dmSendText(state, talker, replyText)
+        } catch (error) {
+          errors += 1
+          const retry = Number((state.dmRetry || {})[key] || 0) + 1
+          const retryMap = { ...(state.dmRetry || {}) }
+          if (retry >= DM_MAX_RETRY) {
+            delete retryMap[key]
+            dmMarkSeen(state, key)
+            lastHandled = String(msg.msg_seqno ?? '')
+            state.dmLastSeq = { ...(state.dmLastSeq || {}), [talker]: lastHandled }
+          } else {
+            retryMap[key] = retry
+          }
+          state.dmRetry = retryMap
+          const msg = String(error?.message || error)
+          if (msg !== dmLastErrorText || Date.now() - dmLastErrorAt > 5 * 60_000) {
+            dmLastErrorText = msg
+            dmLastErrorAt = Date.now()
+            log('warn', `私信回复失败（${isMaster ? '主人' : '网友'}）：${msg}`)
+          }
+          await saveState(state)
+          // 失败就本次先收手，避免把后面的消息也撞进风控
+          abort = true
+          break
+        }
+
+        dmSeenMem.add(key)
+        dmMarkSeen(state, key)
+        lastHandled = String(msg.msg_seqno ?? '')
+        state.dmLastSeq = { ...(state.dmLastSeq || {}), [talker]: lastHandled }
+        if (state.dmRetry && state.dmRetry[key]) {
+          const retryMap = { ...state.dmRetry }
+          delete retryMap[key]
+          state.dmRetry = retryMap
+        }
+        if (isMaster) state.dmMasterToday = Number(state.dmMasterToday || 0) + 1
+        else state.dmOtherToday = Number(state.dmOtherToday || 0) + 1
+        state.dmLog = [{
+          at: Date.now(), key, uid: talker, master: isMaster,
+          text: String(replyText).slice(0, 120),
+        }, ...(Array.isArray(state.dmLog) ? state.dmLog : [])].slice(0, DM_LOG_MAX)
+        dmSendTimes.push(Date.now())
+        replied += 1
+        if (isMaster) masterReplied += 1
+        else otherReplied += 1
+        await saveState(state)
+        log('ok', `私信已回（${isMaster ? '主人' : '网友'}）：${String(replyText).slice(0, 24)}${replyText.length > 24 ? '…' : ''}`)
+        if (replied < DM_MAX_PER_POLL) await sleep(1000)
+      }
+    }
+  } catch (error) {
+    errors += 1
+    const msg = String(error?.message || error)
+    if (msg !== dmLastErrorText || Date.now() - dmLastErrorAt > 5 * 60_000) {
+      dmLastErrorText = msg
+      dmLastErrorAt = Date.now()
+      log('warn', `私信检查失败：${msg}`)
+    }
+  } finally {
+    dmBusy = false
+  }
+  if (examined > 0) await saveState(state)
+  if (examined > 0 && (replied > 0 || skipped > 0)) {
+    log('info', `私信检查：回 ${replied} 条（主人 ${masterReplied} / 别人 ${otherReplied}），跳过 ${skipped} 条${deferred ? `，另有 ${deferred} 条等下一拍` : ''}`)
+  }
+  return {
+    ok: errors === 0,
+    examined, replied, skipped, errors, deferred,
+    masterReplied, otherReplied,
+    ...(errors && dmLastErrorText ? { error: dmLastErrorText } : {}),
+  }
 }
 
 /**
@@ -3487,6 +3994,7 @@ export function apply(ctx) {
 
       if (action === 'save') {
         const patch = body.patch || {}
+        const dmWasOn = Boolean(state.dmReplyOn)
         for (const k of [
           'platform', 'accountUid', 'masterUid', 'manualTopics', 'seedLinks',
           'dailyBudget', 'perRunBudget', 'commentMode', 'commentDailyCap',
@@ -3499,6 +4007,7 @@ export function apply(ctx) {
           'dynamicPublishOn',
           'dyCommentMode', 'dyCommentDailyCap', 'dyCommentChance',
           'dyMentionChance', 'dyMentionThreshold', 'dyMentionName',
+          'dmReplyOn', 'dmOtherChance', 'dmOtherDailyCap',
         ]) if (k in patch) state[k] = patch[k]
         state.dailyBudget = Math.max(0, Number(state.dailyBudget) || 0)
         state.perRunBudget = Math.max(0, Number(state.perRunBudget) || 0)
@@ -3526,6 +4035,17 @@ export function apply(ctx) {
         state.dyMentionChance = Math.min(1, Math.max(0, Number(state.dyMentionChance ?? 0.5)))
         state.dyMentionThreshold = Math.min(1, Math.max(0, Number(state.dyMentionThreshold ?? 0.7)))
         state.dyMentionName = String(state.dyMentionName || '').trim().slice(0, 40)
+        // 私信回复（1.33.24）：主人必回，别人每条按概率回；只处理开启后的新私信
+        state.dmReplyOn = Boolean(state.dmReplyOn)
+        state.dmOtherChance = Math.min(1, Math.max(0, Number(state.dmOtherChance ?? 0.5)))
+        state.dmOtherDailyCap = Math.max(0, Math.min(200, Number(state.dmOtherDailyCap ?? 20) || 0))
+        if (state.dmReplyOn && !dmWasOn) {
+          // 留 5 秒宽限，避免本机与 B站 服务器时钟差把「刚发来的第一条」算成历史
+          state.dmSince = Math.floor(Date.now() / 1000) - 5
+          state.dmRetry = {}
+          log('info', '私信回复已开启：从现在开始，主人必回，别人按概率回（不回历史私信）')
+        }
+        if (!state.dmReplyOn && dmWasOn) log('info', '私信回复已关闭：不再检查新私信')
 
         // 总开关也能从普通 save 进来（前端「确认制」走的都是 save）
         if ('paused' in patch) {
@@ -3767,6 +4287,11 @@ export function apply(ctx) {
         state.notes = (state.notes || []).filter((n) => n.id !== id)
         await saveState(state)
         return sendJson(res, 200, { ok: true, state: publicView(state) })
+      }
+
+      if (action === 'dm.poll') {
+        const r = await dmPoll(state, llm, currentRoute())
+        return sendJson(res, 200, { ...(r || {}), ok: r?.ok !== false && !r?.error, state: publicView(state) })
       }
 
       if (action === 'login.start') {
@@ -4773,6 +5298,21 @@ export function apply(ctx) {
   ctx.effect(() => () => {
     if (dySession) dySession.shutdown().catch(() => {})
     dySession = null
+  })
+
+  // B站私信回复（1.33.24）：主人必回 / 别人概率回。B站 模式下每 15 秒看一次。
+  // 总开关、正在跑一轮、抖音模式、登录失效都会让位；判定和兜底都在 dmPoll 里。
+  ctx.effect(() => {
+    const id = setInterval(async () => {
+      try {
+        const st = await loadState()
+        if (!st.dmReplyOn || st.paused) return
+        if (st.platform === 'douyin') return
+        if (!logged(st.cookies)) return
+        await dmPoll(st, llm, currentRoute())
+      } catch {}
+    }, 15_000)
+    return () => clearInterval(id)
   })
 
   // 连播巡航：一趟跑完只隔 cruiseGapSec 秒就自己开下一趟，不再整小时空等
